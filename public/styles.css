@@ -1660,4 +1660,69 @@ button, input, textarea, select {
   justify-content: center;
 }
 
+/* === 发布弹窗底部选填 Toggle 开关组 === */
+.opt-toggles-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 10px;
+}
 
+.opt-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
+  border-radius: 99px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-page);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.opt-toggle-btn.has-val {
+  border-color: #9CC7B1;
+  background: var(--bg-accent-soft);
+  color: var(--accent);
+  font-weight: 650;
+}
+
+.opt-toggle-btn.is-open {
+  background: var(--text-main);
+  border-color: var(--text-main);
+  color: #fff;
+  font-weight: 650;
+}
+
+.opt-panel {
+  background: var(--bg-page);
+  border: 1px solid var(--border-light);
+  border-radius: 12px;
+  padding: 11px 12px;
+  margin-bottom: 11px;
+}
+
+.opt-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  margin-bottom: 8px;
+}
+
+.ai-mini-toggle {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.ai-mini-toggle summary {
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
