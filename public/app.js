@@ -66,9 +66,52 @@ const state = {
   reviews: [],
   reactions: [],
   recommendations: [],
+  resources: [],
   tasteProfiles: {},
   monthlyDigests: {}
 };
+
+function formatFileSize(bytes) {
+  const b = Number(bytes) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function parseNetdiskShareText(raw) {
+  const text = String(raw || '').trim();
+  const urlMatch = text.match(/https?:\/\/[^\s，。；"'<>）)]+/i);
+  const url = urlMatch ? urlMatch[0] : '';
+  let code = '';
+  const pwdParam = url.match(/[?&]pwd=([a-zA-Z0-9]{3,12})/i);
+  const codeLabel = text.match(/(?:提取码|访问码|密码|口令)[:：\s]*([a-zA-Z0-9]{3,12})/i);
+  if (pwdParam) code = pwdParam[1];
+  else if (codeLabel) code = codeLabel[1];
+  return { url, accessCode: code };
+}
+
+async function uploadResourceBinary(mediaId, file, note = '') {
+  const maxMB = state.config?.maxSingleFileMB || 25;
+  if (file.size > maxMB * 1024 * 1024) {
+    throw new Error(`文件达 ${formatFileSize(file.size)}（直传上限 ${maxMB}MB）。大文件建议传网盘后粘贴分享链接（0 空间占用）！`);
+  }
+  const qs = new URLSearchParams({
+    userId: state.currentUser.id,
+    mediaId,
+    fileName: file.name,
+    note
+  });
+  const resp = await fetch(`/api/resources/upload-file?${qs.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    body: file
+  });
+  const data = await resp.json();
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || `上传失败 (${resp.status})`);
+  }
+  return data.resource;
+}
 
 // === 工具函数 ===
 function esc(str) {
@@ -203,7 +246,8 @@ async function compressImageFile(file, maxWidth = 920, quality = 0.8) {
 // === 初始化与状态刷新 ===
 async function bootstrap() {
   try {
-    const data = await api('/api/bootstrap');
+    const savedUserId = localStorage.getItem('fmd_user_id') || '';
+    const data = await api(`/api/bootstrap?userId=${encodeURIComponent(savedUserId)}`);
     state.storageMode = data.storageMode;
     state.config = data.config || {};
     state.presetStickers = data.presetStickers || [];
@@ -213,11 +257,10 @@ async function bootstrap() {
     state.reviews = data.reviews || [];
     state.reactions = data.reactions || [];
     state.recommendations = data.recommendations || [];
+    state.resources = data.resources || [];
     state.tasteProfiles = data.tasteProfiles || {};
     state.monthlyDigests = data.monthlyDigests || {};
 
-    // 恢复已登录账号；若处于初始体验模式则默认进入「小馆主」方便立即体验
-    const savedUserId = localStorage.getItem('fmd_user_id');
     const matched = state.users.find((u) => u.id === savedUserId);
     if (matched) {
       state.currentUser = matched;
@@ -246,6 +289,10 @@ function syncHeaderUI() {
   document.getElementById('clubSubtitleText').textContent =
     state.config.clubSubtitle || '只属于我们几个人的书影音播客小角落';
 
+  // 正式模式下仅馆主（isAdmin）可见右上角 ⚙️ 设置按钮，彻底防别人误触
+  const canManage = Boolean(state.config.isDemoSeeded || state.currentUser?.isAdmin);
+  document.getElementById('btnOpenSettings').classList.toggle('hidden', !canManage);
+
   const demoBadge = document.getElementById('demoBadge');
   const demoBar = document.getElementById('demoSwitcherBar');
   if (state.config.isDemoSeeded) {
@@ -267,8 +314,7 @@ function syncHeaderUI() {
         state.currentUser = res.user;
         localStorage.setItem('fmd_user_id', res.user.id);
         toast(`已切换至「${res.user.nickname}」视角`);
-        syncHeaderUI();
-        renderActiveTab();
+        await bootstrap();
       };
     });
   } else {
@@ -512,7 +558,7 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
             ${(media.genres || []).slice(0, 4).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}
           </div>
           <div class="co-review-hint">
-            👥 圈内共 ${coReviewsCount} 人记录过 · 查看同条目全部评价 →
+            👥 圈内共 ${coReviewsCount} 人记录过${state.resources.some((x) => x.mediaId === media.id) ? ` · 📦 含 ${state.resources.filter((x) => x.mediaId === media.id).length} 份共享资源` : ''} · 查看详情 →
           </div>
         </div>
       </div>` : ''}
@@ -1461,6 +1507,46 @@ function openMediaDetailModal(mediaId) {
       </div>
     </div>
 
+    <!-- 友邻资源补给站（EPUB/PDF/TXT 直传 + 百度/夸克/阿里云盘链接分享） -->
+    <div class="card" style="margin-bottom:14px;background:var(--bg-page)">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+        <strong style="font-size:14px">📦 友邻资源补给站 (${state.resources.filter((x) => x.mediaId === media.id).length})</strong>
+        <button type="button" id="btnToggleResForm" class="btn-secondary" style="padding:4px 10px;font-size:12px;background:#fff">＋ 传文件 / 贴网盘</button>
+      </div>
+
+      <div id="resFormBox" class="hidden" style="background:#fff;padding:11px;border-radius:12px;border:1px solid var(--border-light);margin-bottom:10px">
+        <div class="seg-group" style="margin-bottom:10px">
+          <button type="button" class="seg-item active" id="tabResLink">🔗 贴网盘/外链（0 空间占用）</button>
+          <button type="button" class="seg-item" id="tabResFile">📂 直传 EPUB / PDF / TXT（≤25MB）</button>
+        </div>
+
+        <div id="paneResLink">
+          <textarea id="resRawPaste" class="form-textarea" rows="2" placeholder="直接整段粘贴百度网盘/夸克/阿里云盘分享口令，自动识别网址与提取码..."></textarea>
+          <div class="form-row-2" style="margin-top:7px">
+            <input id="resUrlInput" class="form-input" placeholder="资源网址 https://..." />
+            <input id="resCodeInput" class="form-input" placeholder="提取码（无则留空）" />
+          </div>
+          <div style="display:flex;gap:8px;margin-top:7px">
+            <input id="resLinkNote" class="form-input" placeholder="备注（选填，如：全本精校 / 4K中字全集）" />
+            <button type="button" id="btnSubmitResLink" class="btn-primary" style="white-space:nowrap">保存链接</button>
+          </div>
+        </div>
+
+        <div id="paneResFile" class="hidden">
+          <div style="font-size:12px;color:var(--text-secondary);margin-bottom:7px">
+            支持直传 EPUB、PDF、TXT、MOBI、AZW3、DOCX、ZIP（独立存于私有云存储桶，不占数据库表；超过 25MB 的视频或超大文件请切到左边贴网盘链接哦）：
+          </div>
+          <input id="resFileInput" type="file" accept=".epub,.pdf,.txt,.mobi,.azw3,.docx,.doc,.md,.zip,.rar,.7z,.mp3,.m4a" class="form-input" />
+          <div style="display:flex;gap:8px;margin-top:7px">
+            <input id="resFileNote" class="form-input" placeholder="备注（选填，如：精校无错字版）" />
+            <button type="button" id="btnSubmitResFile" class="btn-primary" style="white-space:nowrap">⬆️ 上传文件</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="detailResourceList"></div>
+    </div>
+
     <h4 style="margin:0 0 10px;font-size:14.5px">💬 圈内友邻的不同评价 (${itemReviews.length})</h4>
     <div id="detailReviewsList" class="feed-list">
       ${itemReviews.length
@@ -1468,6 +1554,179 @@ function openMediaDetailModal(mediaId) {
         : `<div class="empty-state">还没有人写下评价，快来抢沙发！</div>`}
     </div>
   `);
+
+  // 渲染该作品下的资源列表
+  const resListEl = sheet.querySelector('#detailResourceList');
+  const itemResources = state.resources.filter((x) => x.mediaId === media.id);
+  if (itemResources.length === 0) {
+    resListEl.innerHTML = `<div style="font-size:12.5px;color:var(--text-muted)">还没有人挂资源，手头有电子书或网盘链接的朋友欢迎投喂～</div>`;
+  } else if (!state.currentUser && !state.config.isDemoSeeded) {
+    resListEl.innerHTML = `<div style="font-size:12.5px;color:var(--accent);cursor:pointer" id="btnLoginToSeeRes">🔒 已有友邻分享了 ${itemResources.length} 份资源 · 点击登录圈内账号后查看下载</div>`;
+    resListEl.querySelector('#btnLoginToSeeRes').onclick = () => openAuthModal();
+  } else {
+    resListEl.innerHTML = itemResources
+      .map((resItem) => {
+        const uploader = getUser(resItem.userId);
+        const canDel = state.currentUser && (state.currentUser.id === resItem.userId || state.currentUser.isAdmin);
+        if (resItem.kind === 'file') {
+          return `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:#fff;border:1px solid var(--border-light);border-radius:10px;margin-bottom:6px">
+              <div style="min-width:0;flex:1">
+                <div style="font-size:13px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                  📗 <span class="cat-tag">${esc(resItem.platform || '文件')}</span> ${esc(resItem.fileName)}
+                </div>
+                <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">
+                  ${formatFileSize(resItem.sizeBytes)} · 由 ${esc(uploader.nickname)} 上传${resItem.note ? ` · ${esc(resItem.note)}` : ''}
+                </div>
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0">
+                <button type="button" class="btn-primary" style="padding:5px 10px;font-size:12px" data-dl-res="${esc(resItem.id)}">⬇️ 下载</button>
+                ${canDel ? `<button type="button" class="btn-secondary" style="padding:5px 8px;font-size:12px" data-del-res="${esc(resItem.id)}">✕</button>` : ''}
+              </div>
+            </div>`;
+        }
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:#fff;border:1px solid var(--border-light);border-radius:10px;margin-bottom:6px">
+            <div style="min-width:0;flex:1">
+              <div style="font-size:13px;font-weight:650">
+                ☁️ <span class="cat-tag">${esc(resItem.platform || '网盘')}</span>
+                ${resItem.accessCode ? `<span style="color:var(--accent)">提取码: ${esc(resItem.accessCode)}</span>` : '免提取码直达'}
+              </div>
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">
+                由 ${esc(uploader.nickname)} 分享${resItem.note ? ` · ${esc(resItem.note)}` : ''}
+              </div>
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0">
+              <button type="button" class="btn-primary" style="padding:5px 10px;font-size:12px"
+                      data-open-res-url="${esc(resItem.url || '')}" data-open-res-code="${esc(resItem.accessCode || '')}">
+                ${resItem.accessCode ? '📋 复制码并打开' : '🔗 打开链接'}
+              </button>
+              ${canDel ? `<button type="button" class="btn-secondary" style="padding:5px 8px;font-size:12px" data-del-res="${esc(resItem.id)}">✕</button>` : ''}
+            </div>
+          </div>`;
+      })
+      .join('');
+  }
+
+  // 资源交互绑定
+  sheet.querySelector('#btnToggleResForm').onclick = () => {
+    if (!ensureLoggedIn()) return;
+    sheet.querySelector('#resFormBox').classList.toggle('hidden');
+  };
+
+  const tabLink = sheet.querySelector('#tabResLink');
+  const tabFile = sheet.querySelector('#tabResFile');
+  const paneLink = sheet.querySelector('#paneResLink');
+  const paneFile = sheet.querySelector('#paneResFile');
+  tabLink.onclick = () => {
+    tabLink.classList.add('active');
+    tabFile.classList.remove('active');
+    paneLink.classList.remove('hidden');
+    paneFile.classList.add('hidden');
+  };
+  tabFile.onclick = () => {
+    tabFile.classList.add('active');
+    tabLink.classList.remove('active');
+    paneFile.classList.remove('hidden');
+    paneLink.classList.add('hidden');
+  };
+
+  sheet.querySelector('#resRawPaste').oninput = (e) => {
+    const { url, accessCode } = parseNetdiskShareText(e.target.value);
+    if (url) sheet.querySelector('#resUrlInput').value = url;
+    if (accessCode) sheet.querySelector('#resCodeInput').value = accessCode;
+  };
+
+  sheet.querySelector('#btnSubmitResLink').onclick = async (e) => {
+    const btn = e.currentTarget;
+    const url = sheet.querySelector('#resUrlInput').value.trim();
+    const accessCode = sheet.querySelector('#resCodeInput').value.trim();
+    const note = sheet.querySelector('#resLinkNote').value.trim();
+    if (!url) return toast('请先粘贴有效的网盘或资源网址');
+    btn.disabled = true;
+    try {
+      await api('/api/resources/add-link', 'POST', {
+        userId: state.currentUser.id,
+        mediaId: media.id,
+        url,
+        accessCode,
+        note
+      });
+      toast('☁️ 网盘资源链接已分享！');
+      await bootstrap();
+      openMediaDetailModal(media.id);
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+    }
+  };
+
+  sheet.querySelector('#btnSubmitResFile').onclick = async (e) => {
+    const btn = e.currentTarget;
+    const file = sheet.querySelector('#resFileInput').files?.[0];
+    const note = sheet.querySelector('#resFileNote').value.trim();
+    if (!file) return toast('请先选择要上传的 EPUB / PDF / TXT 等文件');
+    btn.disabled = true;
+    btn.textContent = '上传中...';
+    try {
+      await uploadResourceBinary(media.id, file, note);
+      toast('📗 文件已上传至小馆云端补给站！');
+      await bootstrap();
+      openMediaDetailModal(media.id);
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '⬆️ 上传文件';
+    }
+  };
+
+  resListEl.querySelectorAll('[data-open-res-url]').forEach((btn) => {
+    btn.onclick = async () => {
+      const url = btn.getAttribute('data-open-res-url');
+      const code = btn.getAttribute('data-open-res-code');
+      if (code && navigator.clipboard) {
+        await navigator.clipboard.writeText(code).catch(() => {});
+        toast(`📋 已复制提取码 ${code}，正在跳转网盘...`);
+      }
+      window.open(url, '_blank', 'noopener');
+    };
+  });
+
+  resListEl.querySelectorAll('[data-dl-res]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      btn.textContent = '获取中...';
+      try {
+        const r = await api('/api/resources/download-url', 'POST', {
+          userId: state.currentUser?.id || '',
+          resourceId: btn.getAttribute('data-dl-res')
+        });
+        window.open(r.downloadUrl, '_blank');
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '⬇️ 下载';
+      }
+    };
+  });
+
+  resListEl.querySelectorAll('[data-del-res]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('确定移除这份资源吗？（若是直传文件将同步释放云存储空间）')) return;
+      try {
+        await api('/api/resources/delete', 'POST', {
+          userId: state.currentUser.id,
+          resourceId: btn.getAttribute('data-del-res')
+        });
+        toast('已移除资源');
+        await bootstrap();
+        openMediaDetailModal(media.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
 
   sheet.querySelector('#btnDetailWriteRev').onclick = () => {
     if (!ensureLoggedIn()) return;
@@ -1697,6 +1956,26 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
       </div>
       <input id="pubMentionNote" class="form-input hidden" style="margin-top:8px" placeholder="写句专属投喂悄悄话（留空则默认附带你的短评）" />
     </div>` : ''}
+
+    <details style="margin-bottom:13px;background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
+      <summary style="font-size:13px;font-weight:650;cursor:pointer;color:var(--accent)">
+        📦 顺手附带资源（贴百度/夸克网盘口令，或直传 EPUB / PDF 电子书，可选）
+      </summary>
+      <div style="margin-top:9px">
+        <div class="form-group" style="margin-bottom:8px">
+          <label class="form-label">方式 A：粘贴网盘分享口令或链接（0 空间占用，自动识别提取码）</label>
+          <input id="pubResPaste" class="form-input" placeholder="直接粘贴整段网盘分享文案或 https://... 链接" />
+          <div class="form-row-2" style="margin-top:6px">
+            <input id="pubResCode" class="form-input" placeholder="提取码（自动提取或手填）" />
+            <input id="pubResNote" class="form-input" placeholder="资源备注（如：全集 / 精校版）" />
+          </div>
+        </div>
+        <div class="form-group" style="margin-bottom:0">
+          <label class="form-label">方式 B：直接上传电子书或文档（EPUB / PDF / TXT / MOBI / ZIP，≤25MB）</label>
+          <input id="pubResFile" type="file" accept=".epub,.pdf,.txt,.mobi,.azw3,.docx,.doc,.md,.zip,.rar,.7z" class="form-input" />
+        </div>
+      </div>
+    </details>
 
     <div style="display:flex;gap:10px;margin-top:16px">
       ${existingReview?.id ? `<button type="button" id="btnDeleteMyRev" class="btn-danger-outline">删除记录</button>` : ''}
@@ -1957,11 +2236,31 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     };
   }
 
+  const pubResPaste = sheet.querySelector('#pubResPaste');
+  if (pubResPaste) {
+    pubResPaste.oninput = (e) => {
+      const { url, accessCode } = parseNetdiskShareText(e.target.value);
+      if (url) pubResPaste.dataset.cleanUrl = url;
+      if (accessCode) sheet.querySelector('#pubResCode').value = accessCode;
+    };
+  }
+
   // 提交发布
   sheet.querySelector('#btnSubmitPublish').onclick = async (e) => {
     const btn = e.currentTarget;
     const title = sheet.querySelector('#pubTitle').value.trim();
     if (!title) return toast('请填写作品名称');
+
+    const rawPaste = pubResPaste ? pubResPaste.value.trim() : '';
+    const parsedLink = parseNetdiskShareText(rawPaste);
+    const attachedLink = parsedLink.url
+      ? {
+          url: parsedLink.url,
+          accessCode: sheet.querySelector('#pubResCode')?.value.trim() || parsedLink.accessCode,
+          note: sheet.querySelector('#pubResNote')?.value.trim() || ''
+        }
+      : null;
+    const attachedFile = sheet.querySelector('#pubResFile')?.files?.[0] || null;
 
     btn.disabled = true;
     btn.textContent = '发布中...';
@@ -1990,8 +2289,19 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
           isSpoiler: sheet.querySelector('#pubSpoiler').checked
         },
         mentionUserIds: [...draft.mentionIds],
-        mentionNote: mentionNoteInput ? mentionNoteInput.value.trim() : ''
+        mentionNote: mentionNoteInput ? mentionNoteInput.value.trim() : '',
+        attachedLink
       });
+
+      if (attachedFile && res.mediaItem?.id) {
+        btn.textContent = '正在上传附件...';
+        await uploadResourceBinary(
+          res.mediaItem.id,
+          attachedFile,
+          sheet.querySelector('#pubResNote')?.value.trim() || ''
+        );
+      }
+
       closeModal();
       toast(res.mergedExisting ? '✅ 已发布并自动归并到同作品条目下！' : '✅ 新作品与评价已发布！');
       await bootstrap();
@@ -2241,6 +2551,10 @@ function openStickerUploadModal() {
 // === 模态框 6：圈子管理、AI API 接入与一键清空演示数据 ===
 function openSettingsModal() {
   const cfg = state.config || {};
+  if (!cfg.isDemoSeeded && !state.currentUser?.isAdmin) {
+    toast('🔒 只有小馆创始人（馆主）可以打开管理设置');
+    return;
+  }
   const presetBtns = AI_PROVIDER_PRESETS.map(
     (p, idx) => `<button type="button" class="pill-btn" style="font-size:12px;padding:4px 10px" data-ai-preset="${idx}">${esc(p.name)}</button>`
   ).join('');
@@ -2250,14 +2564,17 @@ function openSettingsModal() {
       ? '☁️ 已连接 Supabase 云端数据库（多端实时永久同步）'
       : '💻 当前使用本地文件存储 data/db.json（本地永久保存，线上部署可接入 Supabase）';
 
+  const usedMB = ((cfg.usedStorageBytes || 0) / (1024 * 1024)).toFixed(2);
+
   const sheet = openModal(`
     <div class="modal-head">
-      <h2>⚙️ 圈子管理与 AI API 接入</h2>
+      <h2>⚙️ 馆主专属后台设置（仅你可见）</h2>
       <button class="close-btn" data-close-modal>✕</button>
     </div>
 
-    <div style="font-size:12px;padding:8px 11px;border-radius:10px;background:var(--bg-accent-soft);color:var(--accent);margin-bottom:13px">
-      存储状态：${esc(storageText)}
+    <div style="font-size:12px;padding:9px 12px;border-radius:10px;background:var(--bg-accent-soft);color:var(--accent);margin-bottom:13px;line-height:1.6">
+      <div>存储状态：${esc(storageText)}</div>
+      <div>📦 直传电子书/PDF 空间占用：<strong>${usedMB} MB</strong> / 1024 MB 免费额度（百度/夸克等网盘链接占 0 MB）</div>
     </div>
 
     <div class="form-row-2">
@@ -2267,7 +2584,7 @@ function openSettingsModal() {
       </div>
       <div class="form-group">
         <label class="form-label">朋友注册邀请码</label>
-        <input id="cfgInviteCode" class="form-input" placeholder="如 FRIENDS2027" value="FRIENDS" />
+        <input id="cfgInviteCode" class="form-input" placeholder="如 FRIENDS2027" value="${esc(cfg.inviteCode || 'FRIENDS')}" />
       </div>
     </div>
     <div class="form-group">
@@ -2346,6 +2663,7 @@ function openSettingsModal() {
     btn.textContent = '连接中...';
     try {
       const r = await api('/api/admin/test-ai', 'POST', {
+        userId: state.currentUser?.id || '',
         aiBaseUrl: sheet.querySelector('#cfgAiBaseUrl').value.trim(),
         aiModel: sheet.querySelector('#cfgAiModel').value.trim(),
         aiApiKey: sheet.querySelector('#cfgAiKey').value.trim()
@@ -2403,6 +2721,8 @@ function openSettingsModal() {
   const restoreBtn = sheet.querySelector('#btnRestoreDemo');
   if (restoreBtn) {
     restoreBtn.onclick = async () => {
+      const check = prompt('⚠️ 警告：恢复演示示例会覆盖当前小馆里的全部正式记录！如确定恢复，请手动输入大写 DEMO：');
+      if (check !== 'DEMO') return;
       await api('/api/admin/reset-demo', 'POST', {
         userId: state.currentUser?.id || '',
         mode: 'restore_seed'
