@@ -43,6 +43,7 @@ const AI_PROVIDER_PRESETS = [
 
 const state = {
   activeTab: 'feed',
+  feedLayout: localStorage.getItem('fmd_feed_layout') || 'waterfall',
   feedCategory: 'all',
   feedSearch: '',
   libCategory: 'all',
@@ -360,7 +361,7 @@ function renderActiveTab() {
   else if (state.activeTab === 'me') renderMeTab();
 }
 
-// === Tab 1: 动态广场 ===
+// === Tab 1: 动态广场（默认小红书双列瀑布流 + 可一键切换单列列表）===
 function renderFeedTab() {
   const main = document.getElementById('mainContent');
   const catButtons = Object.entries(CATEGORY_META)
@@ -384,33 +385,54 @@ function renderFeedTab() {
     if (state.feedCategory !== 'all' && media.category !== state.feedCategory) return false;
     if (!q) return true;
     const u = getUser(rev.userId);
+    const fuTexts = (rev.followUps || []).map((f) => `${f.progressTag || ''} ${f.content || ''}`);
     const hay = [
       media.title,
       media.creator,
       media.regionLanguage,
       ...(media.genres || []),
       u.nickname,
-      rev.content
+      rev.content,
+      ...fuTexts
     ]
       .join(' ')
       .toLowerCase();
     return hay.includes(q);
   });
 
-  const cardsHtml = filtered.length
-    ? filtered.map((rev) => renderReviewCardHtml(rev, { showMediaSnippet: true })).join('')
-    : `<div class="empty-state">
+  let bodyHtml = '';
+  if (!filtered.length) {
+    bodyHtml = `<div class="empty-state">
          <p style="margin:0 0 10px;font-size:15px;color:var(--text-secondary)">还没有符合条件的动态记录</p>
          <button class="btn-primary" id="btnEmptyPublish">＋ 记下第一笔书影音或播客</button>
        </div>`;
+  } else if (state.feedLayout === 'waterfall') {
+    const leftCol = [];
+    const rightCol = [];
+    filtered.forEach((rev, idx) => {
+      const card = renderWaterfallCardHtml(rev);
+      if (idx % 2 === 0) leftCol.push(card);
+      else rightCol.push(card);
+    });
+    bodyHtml = `
+      <div class="wf-masonry">
+        <div class="wf-col">${leftCol.join('')}</div>
+        <div class="wf-col">${rightCol.join('')}</div>
+      </div>`;
+  } else {
+    bodyHtml = `<div class="feed-list">${filtered.map((rev) => renderReviewCardHtml(rev, { showMediaSnippet: true })).join('')}</div>`;
+  }
 
   main.innerHTML = `
     <div class="filter-bar">${catButtons}</div>
     <div class="search-row">
       <input id="feedSearchInput" class="search-input" type="search"
-             placeholder="搜作品名、题材、国家、朋友昵称或评语..." value="${esc(state.feedSearch)}" />
+             placeholder="搜作品、题材、朋友昵称或评语..." value="${esc(state.feedSearch)}" />
+      <button id="btnToggleFeedLayout" class="layout-toggle-btn" title="切换双列卡片或单列大图">
+        ${state.feedLayout === 'waterfall' ? '☰ 列表' : '⊞ 双列'}
+      </button>
     </div>
-    <div class="feed-list">${cardsHtml}</div>
+    ${bodyHtml}
   `;
 
   main.querySelectorAll('[data-feed-cat]').forEach((btn) => {
@@ -419,6 +441,12 @@ function renderFeedTab() {
       renderFeedTab();
     };
   });
+
+  document.getElementById('btnToggleFeedLayout').onclick = () => {
+    state.feedLayout = state.feedLayout === 'waterfall' ? 'list' : 'waterfall';
+    localStorage.setItem('fmd_feed_layout', state.feedLayout);
+    renderFeedTab();
+  };
 
   const sInput = document.getElementById('feedSearchInput');
   sInput.oninput = (e) => {
@@ -434,7 +462,124 @@ function renderFeedTab() {
   const emptyBtn = document.getElementById('btnEmptyPublish');
   if (emptyBtn) emptyBtn.onclick = () => openPublishModal();
 
-  bindReviewCardEvents(main);
+  main.querySelectorAll('[data-open-note]').forEach((card) => {
+    card.onclick = () => openReviewNoteModal(card.getAttribute('data-open-note'));
+  });
+
+  if (state.feedLayout !== 'waterfall') {
+    bindReviewCardEvents(main);
+  }
+}
+
+function renderWaterfallCardHtml(rev) {
+  const user = getUser(rev.userId);
+  const media = getMedia(rev.mediaId);
+  if (!media) return '';
+
+  const catLabel = CATEGORY_META[media.category]?.label || '作品';
+  const statusInfo = STATUS_META[rev.watchStatus] || STATUS_META.done;
+  const attInfo = rev.attitude ? ATTITUDE_META[rev.attitude] : null;
+  const followUps = Array.isArray(rev.followUps) ? rev.followUps : [];
+  const rxCount = state.reactions.filter((rx) => rx.reviewId === rev.id).length;
+  const hasRes = state.resources.some((r) => r.mediaId === media.id);
+
+  // 优先选作品海报；若无海报且初评不含剧透且传了配图，用首张配图；否则生成杂志排版封面
+  const nonSpoilerImg = !rev.isSpoiler && Array.isArray(rev.imageUrls) && rev.imageUrls[0] ? rev.imageUrls[0] : '';
+  const coverSrc = media.coverUrl || nonSpoilerImg;
+  const bg = hashTitlePalette(media.title, media.paletteIndex);
+
+  const coverInner = coverSrc
+    ? `<img class="wf-cover-img" src="${esc(coverSrc)}" alt="${esc(media.title)}" loading="lazy"
+            onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');" />
+       <div class="editorial-cover hidden" style="background:${bg}">
+         <span class="ed-cat">${esc(catLabel)}</span>
+         <div class="ed-title">${esc(media.title)}</div>
+         <span class="ed-year">${esc(media.releaseYear || '精选')}</span>
+       </div>`
+    : `<div class="editorial-cover" style="background:${bg}">
+         <span class="ed-cat">${esc(catLabel)}</span>
+         <div class="ed-title">${esc(media.title)}</div>
+         <span class="ed-year">${esc(media.releaseYear || '精选')}</span>
+       </div>`;
+
+  // 摘要优先展示最新一条追评（如有），否则展示初评
+  let excerpt = '';
+  if (followUps.length > 0) {
+    const latestFu = followUps[followUps.length - 1];
+    excerpt = latestFu.isSpoiler
+      ? '⚠️ 最新追评含剧透 · 点开查看'
+      : `【追评】${latestFu.content || '更新了图片'}`;
+  } else if (rev.isSpoiler) {
+    excerpt = '⚠️ 含剧透评价 · 点击点开详情';
+  } else {
+    excerpt = rev.content || `${user.nickname}${statusInfo.verb}这部作品`;
+  }
+
+  const userAv = user.avatarUrl
+    ? `<span class="tiny-av-img" style="background:${esc(user.avatarColor || '#2A6B4C')}"><img src="${esc(user.avatarUrl)}" alt="av" /></span>`
+    : `<span class="tiny-av-img" style="background:${esc(user.avatarColor || '#2A6B4C')}">${esc((user.nickname || '友').slice(0, 1))}</span>`;
+
+  return `
+    <article class="wf-card" data-open-note="${esc(rev.id)}">
+      <div class="wf-cover-wrap">
+        ${coverInner}
+        <span class="wf-badge-tl">${esc(catLabel)}${hasRes ? ' · 📦' : ''}</span>
+        ${followUps.length > 0 ? `<span class="wf-badge-tr">🔥 追评+${followUps.length}</span>` : ''}
+        <div class="wf-cover-shade">
+          <span>${attInfo ? attInfo.label : esc(statusInfo.label)}</span>
+          <span style="color:#FCD34D">${rev.rating ? '★'.repeat(Math.round(rev.rating)) : ''}</span>
+        </div>
+      </div>
+      <div class="wf-body">
+        <div class="wf-work-title">${esc(media.title)}</div>
+        <div class="wf-excerpt">${esc(excerpt)}</div>
+        <div class="wf-footer">
+          <div class="wf-author">
+            ${userAv}
+            <span class="wf-author-name">${esc(user.nickname)} · ${esc(statusInfo.label)}</span>
+          </div>
+          <span class="wf-stats">💬 ${rxCount}</span>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+function renderFollowUpsTimelineHtml(rev, canDelete = false) {
+  const list = Array.isArray(rev.followUps) ? rev.followUps : [];
+  if (list.length === 0) return '';
+  return `
+    <div class="followup-track">
+      ${list
+        .map((fu, idx) => {
+          const spKey = `fu_${fu.id}`;
+          const revealed = state.revealedSpoilers.has(spKey);
+          const spCls = fu.isSpoiler ? `spoiler-masked ${revealed ? 'revealed' : ''}` : '';
+          const imgs = Array.isArray(fu.imageUrls) && fu.imageUrls.length > 0
+            ? `<div class="review-images">${fu.imageUrls.map((u) => `<img src="${esc(u)}" alt="追评图" data-zoom-img="${esc(u)}" />`).join('')}</div>`
+            : '';
+          return `
+            <div class="followup-item">
+              <div class="followup-head">
+                <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+                  <strong style="color:var(--accent)">📌 第 ${idx + 1} 次追评</strong>
+                  ${fu.progressTag ? `<span class="followup-tag">${esc(fu.progressTag)}</span>` : ''}
+                  ${fu.statusBadge ? `<span class="followup-tag">${esc(fu.statusBadge)}</span>` : ''}
+                  <span>${formatDate(fu.createdAt)}</span>
+                </div>
+                ${canDelete ? `<button type="button" class="btn-secondary" style="padding:1px 6px;font-size:11px" data-del-followup="${esc(fu.id)}" data-fu-rev="${esc(rev.id)}">删除</button>` : ''}
+              </div>
+              <div class="${spCls}">
+                ${fu.isSpoiler ? `<div class="spoiler-banner" data-reveal-spoiler="${esc(spKey)}">⚠️ 本条追评含剧透 · ${revealed ? '点击折叠' : '点击查看'}</div>` : ''}
+                <div class="spoiler-inner">
+                  ${fu.content ? `<p class="review-text" style="font-size:13.5px">${esc(fu.content)}</p>` : ''}
+                  ${imgs}
+                </div>
+              </div>
+            </div>`;
+        })
+        .join('')}
+    </div>`;
 }
 
 function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
@@ -537,10 +682,13 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
               ${attInfo ? `<span class="attitude-badge ${attInfo.cls}">${attInfo.label}</span>` : ''}
               ${rev.rating ? `<span class="stars-inline">${renderStars(rev.rating)}</span>` : ''}
             </div>
-            <span class="time-text">${formatDate(rev.updatedAt || rev.createdAt)}</span>
+            <span class="time-text">${formatDate(rev.createdAt)}</span>
           </div>
         </div>
-        ${isMine ? `<button class="btn-secondary" style="padding:4px 10px;font-size:12px" data-edit-rev="${esc(rev.id)}">编辑</button>` : ''}
+        <div style="display:flex;gap:5px">
+          ${isMine ? `<button class="btn-primary" style="padding:4px 10px;font-size:12px" data-add-followup="${esc(rev.id)}">＋追评</button>` : ''}
+          ${isMine ? `<button class="btn-secondary" style="padding:4px 10px;font-size:12px" data-edit-rev="${esc(rev.id)}">编辑初评</button>` : ''}
+        </div>
       </div>
 
       ${showMediaSnippet ? `
@@ -572,12 +720,13 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
         </div>
       </div>` : ''}
 
+      ${renderFollowUpsTimelineHtml(rev, Boolean(isMine || state.currentUser?.isAdmin))}
       ${commentsHtml}
 
       <div class="reaction-bar">
         ${stickerPillsHtml}
         <button class="add-reaction-btn" data-open-picker="${esc(rev.id)}">
-          😊 ${pickerOpen ? '收起面板' : '贴表情 / 吐槽'}
+          😊 ${pickerOpen ? '收起面板' : '贴表情 / 评论'}
         </button>
       </div>
       ${pickerHtml}
@@ -705,6 +854,29 @@ function bindReviewCardEvents(container, onAfterMutation = null) {
       if (!rev) return;
       const media = getMedia(rev.mediaId);
       openPublishModal(media, rev);
+    };
+  });
+
+  container.querySelectorAll('[data-add-followup]').forEach((btn) => {
+    btn.onclick = () => {
+      openReviewNoteModal(btn.getAttribute('data-add-followup'), true);
+    };
+  });
+
+  container.querySelectorAll('[data-del-followup]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('确定删除这条追评吗？')) return;
+      try {
+        await api('/api/reviews/delete-followup', 'POST', {
+          userId: state.currentUser.id,
+          reviewId: btn.getAttribute('data-fu-rev'),
+          followUpId: btn.getAttribute('data-del-followup')
+        });
+        toast('已删除追评');
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
     };
   });
 }
@@ -1323,19 +1495,23 @@ function renderMeTab() {
               const m = getMedia(r.mediaId);
               if (!m) return '';
               return `
-                <div class="rank-row" data-open-media="${esc(m.id)}">
+                <div class="rank-row" data-open-my-note="${esc(r.id)}">
                   <div style="flex:1;min-width:0">
                     <div style="font-weight:650;font-size:14px">
                       <span class="cat-tag">${esc(CATEGORY_META[m.category]?.label || '')}</span>
                       ${esc(m.title)}
+                      ${(r.followUps?.length || 0) > 0 ? `<span class="followup-tag">追评×${r.followUps.length}</span>` : ''}
                     </div>
                     <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
                       ${esc(STATUS_META[r.watchStatus]?.label || '')}
                       ${r.rating ? ` · ${renderStars(r.rating)}` : ''}
-                      ${r.content ? ` · ${esc(r.content.slice(0, 36))}` : ''}
+                      ${r.content ? ` · ${esc(r.content.slice(0, 32))}` : ''}
                     </div>
                   </div>
-                  <button class="btn-secondary" style="padding:4px 9px;font-size:12px" data-edit-my-rev="${esc(r.id)}">修改</button>
+                  <div style="display:flex;gap:5px">
+                    <button class="btn-primary" style="padding:4px 9px;font-size:12px" data-followup-my-rev="${esc(r.id)}">＋追评</button>
+                    <button class="btn-secondary" style="padding:4px 9px;font-size:12px" data-edit-my-rev="${esc(r.id)}">改初评</button>
+                  </div>
                 </div>`;
             })
             .join('')
@@ -1404,6 +1580,17 @@ function renderMeTab() {
     el.onclick = () => openMediaDetailModal(el.getAttribute('data-open-media'));
   });
 
+  main.querySelectorAll('[data-open-my-note]').forEach((el) => {
+    el.onclick = () => openReviewNoteModal(el.getAttribute('data-open-my-note'));
+  });
+
+  main.querySelectorAll('[data-followup-my-rev]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      openReviewNoteModal(btn.getAttribute('data-followup-my-rev'), true);
+    };
+  });
+
   main.querySelectorAll('[data-edit-my-rev]').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
@@ -1411,6 +1598,379 @@ function renderMeTab() {
       if (rev) openPublishModal(getMedia(rev.mediaId), rev);
     };
   });
+}
+
+// === 模态框 0：小红书式单篇评价笔记详情（初评 + 时间线追评 + 表情包 + 底部评论盖楼）===
+function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
+  const rev = state.reviews.find((r) => r.id === reviewId);
+  if (!rev) return;
+  const media = getMedia(rev.mediaId);
+  if (!media) return;
+  const author = getUser(rev.userId);
+  const isMine = state.currentUser?.id === rev.userId;
+  const statusInfo = STATUS_META[rev.watchStatus] || STATUS_META.done;
+  const attInfo = rev.attitude ? ATTITUDE_META[rev.attitude] : null;
+
+  const coReviewsCount = state.reviews.filter((r) => r.mediaId === media.id).length;
+  const resCount = state.resources.filter((x) => x.mediaId === media.id).length;
+
+  const revReactions = state.reactions.filter((rx) => rx.reviewId === rev.id);
+  const stickerGroups = new Map();
+  const comments = [];
+  for (const rx of revReactions) {
+    if (rx.reactionType === 'comment') {
+      comments.push(rx);
+    } else {
+      const gKey = `${rx.reactionType}::${rx.codeOrStickerId}`;
+      if (!stickerGroups.has(gKey)) {
+        stickerGroups.set(gKey, { type: rx.reactionType, code: rx.codeOrStickerId, userIds: [] });
+      }
+      stickerGroups.get(gKey).userIds.push(rx.userId);
+    }
+  }
+
+  const activeStickersHtml = [...stickerGroups.values()]
+    .map((g) => {
+      const mine = state.currentUser && g.userIds.includes(state.currentUser.id);
+      const who = g.userIds.map((id) => getUser(id).nickname).join('、');
+      if (g.type === 'preset') {
+        const p = state.presetStickers.find((x) => x.code === g.code) || { emoji: '✨', label: g.code, bg: '#F1EFE9', text: '#333' };
+        return `<button class="sticker-pill ${mine ? 'mine' : ''}" style="background:${p.bg};color:${p.text}" title="${esc(who)}" data-note-rx="preset" data-note-code="${esc(g.code)}"><span>${p.emoji}</span><span>${esc(p.label)}</span><strong>${g.userIds.length}</strong></button>`;
+      }
+      const cs = state.customStickers.find((s) => s.id === g.code);
+      if (!cs) return '';
+      return `<button class="sticker-pill ${mine ? 'mine' : ''}" style="background:#F3F2EE;color:#1F221E" title="${esc(who)}" data-note-rx="sticker" data-note-code="${esc(g.code)}"><img class="custom-stk-img" src="${esc(cs.imageUrl)}" alt="stk" /><span>${esc(cs.name)}</span><strong>${g.userIds.length}</strong></button>`;
+    })
+    .join('');
+
+  const allStickerChoicesHtml = [
+    ...state.presetStickers.map(
+      (p) => `<button class="sticker-pill" style="background:${p.bg};color:${p.text}" data-note-rx="preset" data-note-code="${esc(p.code)}"><span>${p.emoji}</span><span>${esc(p.label)}</span></button>`
+    ),
+    ...state.customStickers.map(
+      (s) => `<button class="sticker-pill" style="background:#fff;color:#1F221E" data-note-rx="sticker" data-note-code="${esc(s.id)}"><img class="custom-stk-img" src="${esc(s.imageUrl)}" alt="stk" /><span>${esc(s.name)}</span></button>`
+    )
+  ].join('');
+
+  const isRevealed = state.revealedSpoilers.has(rev.id);
+  const spoilerCls = rev.isSpoiler ? `spoiler-masked ${isRevealed ? 'revealed' : ''}` : '';
+  const imagesHtml = Array.isArray(rev.imageUrls) && rev.imageUrls.length > 0
+    ? `<div class="review-images" style="margin-top:10px">${rev.imageUrls.map((u) => `<img src="${esc(u)}" alt="配图" style="width:128px;height:128px" data-zoom-img="${esc(u)}" />`).join('')}</div>`
+    : '';
+
+  const sheet = openModal(`
+    <div class="modal-head">
+      <div style="display:flex;align-items:center;gap:9px">
+        ${renderAvatarHtml(author, 'avatar-md')}
+        <div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <strong style="font-size:14.5px">${esc(author.nickname)}</strong>
+            <span class="status-verb">${esc(statusInfo.verb)}</span>
+            ${attInfo ? `<span class="attitude-badge ${attInfo.cls}">${attInfo.label}</span>` : ''}
+            ${rev.rating ? `<span class="stars-inline">${renderStars(rev.rating)}</span>` : ''}
+          </div>
+          <div class="time-text">初评于 ${formatDate(rev.createdAt)}</div>
+        </div>
+      </div>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+
+    <!-- 关联作品横幅：点击可去查看同作品下所有人的评价和共享电子书/网盘 -->
+    <div class="media-snippet" id="noteJumpMedia">
+      ${renderPosterHtml(media)}
+      <div class="media-snippet-info">
+        <div class="media-title-row">
+          <span class="cat-tag">${esc(CATEGORY_META[media.category]?.label || '作品')}</span>
+          <span class="media-title">${esc(media.title)}</span>
+        </div>
+        <div class="media-meta-line">
+          ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · '))}
+        </div>
+        <div class="co-review-hint">
+          👥 查看该作品全部 ${coReviewsCount} 人评价${resCount ? ` & 📦 ${resCount} 份资源` : ' & 传资源'} →
+        </div>
+      </div>
+    </div>
+
+    <!-- 初评正文 -->
+    <div class="review-body ${spoilerCls}" style="margin:12px 0">
+      ${rev.isSpoiler ? `<div class="spoiler-banner" data-note-spoiler="${esc(rev.id)}">⚠️ 初评含剧透 · ${isRevealed ? '点击折叠' : '点击拨开查看'}</div>` : ''}
+      <div class="spoiler-inner">
+        <p class="review-text" style="font-size:15px;line-height:1.65">${esc(rev.content || '（未写初评文字）')}</p>
+        ${imagesHtml}
+      </div>
+    </div>
+
+    <!-- 时间线追评列表 -->
+    ${renderFollowUpsTimelineHtml(rev, Boolean(isMine || state.currentUser?.isAdmin))}
+
+    <!-- 操作按钮行：作者本人可写追评/改初评；其他好友可一键也去评这部 -->
+    <div style="display:flex;gap:8px;margin:12px 0">
+      ${isMine
+        ? `<button type="button" id="btnToggleFuComposer" class="btn-primary" style="flex:1">➕ 写追评（保留原评继续追加）</button>
+           <button type="button" id="btnNoteEditOrig" class="btn-secondary">改初评</button>`
+        : `<button type="button" id="btnAlsoReviewMedia" class="btn-secondary" style="width:100%">✍️ 我也看过/在追这部，写我的评价</button>`}
+    </div>
+
+    <!-- 作者专属：追加追评展开面板 -->
+    ${isMine ? `
+    <div id="fuComposerBox" class="card ${autoOpenFollowUp ? '' : 'hidden'}" style="background:var(--bg-accent-soft);border-color:#B7D7C5;margin-bottom:12px">
+      <div style="font-weight:700;font-size:13.5px;color:var(--accent);margin-bottom:8px">📌 追加一条新追评（原评会完整保留）</div>
+      <div class="form-row-2">
+        <div class="form-group" style="margin-bottom:8px">
+          <label class="form-label">当前进度小标签（选填）</label>
+          <input id="fuProgressTag" class="form-input" placeholder="如：看到80% / 大结局看完 / 二刷" />
+        </div>
+        <div class="form-group" style="margin-bottom:8px">
+          <label class="form-label">顺手更新状态（可选）</label>
+          <select id="fuNewStatus" class="form-select">
+            ${Object.entries(STATUS_META).map(([k, v]) => `<option value="${k}" ${rev.watchStatus === k ? 'selected' : ''}>状态：${v.label}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div class="form-row-2" style="margin-bottom:8px">
+        <div>
+          <label class="form-label">当前态度</label>
+          <select id="fuNewAtt" class="form-select">
+            ${Object.entries(ATTITUDE_META).map(([k, v]) => `<option value="${k}" ${(rev.attitude || 'recommend') === k ? 'selected' : ''}>${v.label}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <label class="form-label">当前星级（可随感受改分）</label>
+          <select id="fuNewRating" class="form-select">
+            ${[5, 4, 3, 2, 1].map((n) => `<option value="${n}" ${(rev.rating || 5) === n ? 'selected' : ''}>${'★'.repeat(n)} (${n}星)</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <textarea id="fuContent" class="form-textarea" rows="3" placeholder="看着看着打脸了？还是越看越封神？把你此刻的新感受记下来..."></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:7px;flex-wrap:wrap;gap:8px">
+        <div style="display:flex;align-items:center;gap:10px">
+          <label class="btn-secondary" style="padding:4px 9px;font-size:12px;background:#fff;cursor:pointer">
+            📷 附图
+            <input id="fuImgFile" type="file" accept="image/*" multiple class="hidden" />
+          </label>
+          <label style="font-size:12px;color:#9A6316;cursor:pointer;display:flex;align-items:center;gap:3px">
+            <input type="checkbox" id="fuSpoiler" /> 含剧透
+          </label>
+        </div>
+        <button type="button" id="btnSubmitFollowUp" class="btn-primary">✅ 发布追评</button>
+      </div>
+      <div id="fuImgsPreview" class="review-images"></div>
+    </div>` : ''}
+
+    <!-- 表情包贴纸互动区 -->
+    <div style="padding:10px 0;border-top:1px dashed var(--border-light)">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+        ${activeStickersHtml}
+        <button type="button" id="btnNoteToggleStickerTray" class="add-reaction-btn">😊 贴个表情印章</button>
+      </div>
+      <div id="noteStickerTray" class="sticker-picker-tray hidden">
+        <div class="picker-grid" style="margin-bottom:0">${allStickerChoicesHtml}</div>
+      </div>
+    </div>
+
+    <!-- 小红书式友邻评论盖楼区 -->
+    <div class="xhs-comments-section">
+      <h4 style="margin:0 0 8px;font-size:13.5px;color:var(--text-secondary)">💬 友邻评论讨论 (${comments.length})</h4>
+      ${comments.length
+        ? comments
+            .map((c) => {
+              const cu = getUser(c.userId);
+              const canDelC = state.currentUser && (state.currentUser.id === c.userId || state.currentUser.isAdmin);
+              return `
+                <div class="xhs-comment-row">
+                  ${renderAvatarHtml(cu, 'mini-avatar')}
+                  <div style="flex:1;min-width:0">
+                    <div style="display:flex;align-items:center;justify-content:space-between">
+                      <span style="font-size:12.5px;font-weight:650;color:var(--text-secondary)">${esc(cu.nickname)} <span style="font-weight:400;color:var(--text-muted);margin-left:4px">${formatDate(c.createdAt)}</span></span>
+                      <div style="display:flex;gap:8px">
+                        <button type="button" style="border:none;background:none;color:var(--accent);font-size:12px;cursor:pointer;padding:0" data-reply-nick="${esc(cu.nickname)}">回复</button>
+                        ${canDelC ? `<button type="button" style="border:none;background:none;color:var(--text-muted);font-size:12px;cursor:pointer;padding:0" data-del-comment="${esc(c.id)}">删除</button>` : ''}
+                      </div>
+                    </div>
+                    <div style="font-size:13.5px;color:var(--text-main);margin-top:2px;word-break:break-word">${esc(c.commentText)}</div>
+                  </div>
+                </div>`;
+            })
+            .join('')
+        : `<div style="font-size:12.5px;color:var(--text-muted);padding:10px 0">还没有评论，快来底下坐沙发和 ${esc(author.nickname)} 聊聊！</div>`}
+    </div>
+
+    <!-- 吸底评论发送框 -->
+    <div class="xhs-sticky-composer">
+      <input id="noteCommentInput" class="form-input" style="border-radius:99px" placeholder="说点什么，在底下一起讨论..." />
+      <button type="button" id="btnNoteSendComment" class="btn-primary" style="border-radius:99px;white-space:nowrap">发送</button>
+    </div>
+  `);
+
+  sheet.querySelector('#noteJumpMedia').onclick = () => openMediaDetailModal(media.id);
+
+  sheet.querySelectorAll('[data-note-spoiler], [data-reveal-spoiler]').forEach((el) => {
+    el.onclick = () => {
+      const key = el.getAttribute('data-note-spoiler') || el.getAttribute('data-reveal-spoiler');
+      if (state.revealedSpoilers.has(key)) state.revealedSpoilers.delete(key);
+      else state.revealedSpoilers.add(key);
+      openReviewNoteModal(rev.id);
+    };
+  });
+
+  sheet.querySelectorAll('[data-zoom-img]').forEach((img) => {
+    img.onclick = (e) => {
+      e.stopPropagation();
+      document.getElementById('lightboxImg').src = img.getAttribute('data-zoom-img');
+      document.getElementById('lightbox').classList.remove('hidden');
+    };
+  });
+
+  sheet.querySelectorAll('[data-del-followup]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('确定删除这条追评吗？')) return;
+      await api('/api/reviews/delete-followup', 'POST', {
+        userId: state.currentUser.id,
+        reviewId: rev.id,
+        followUpId: btn.getAttribute('data-del-followup')
+      });
+      toast('已删除追评');
+      await bootstrap();
+      openReviewNoteModal(rev.id);
+    };
+  });
+
+  const btnToggleFu = sheet.querySelector('#btnToggleFuComposer');
+  if (btnToggleFu) {
+    const fuBox = sheet.querySelector('#fuComposerBox');
+    const fuImages = [];
+    btnToggleFu.onclick = () => {
+      fuBox.classList.toggle('hidden');
+      if (!fuBox.classList.contains('hidden')) {
+        sheet.querySelector('#fuContent')?.focus();
+      }
+    };
+    if (autoOpenFollowUp) {
+      setTimeout(() => sheet.querySelector('#fuContent')?.focus(), 80);
+    }
+    sheet.querySelector('#btnNoteEditOrig').onclick = () => openPublishModal(media, rev);
+
+    const paintFuImgs = () => {
+      const p = sheet.querySelector('#fuImgsPreview');
+      p.innerHTML = fuImages
+        .map((u, i) => `<div style="position:relative"><img src="${esc(u)}" alt="fu" /><button type="button" data-rm-fu="${i}" style="position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;border:none;background:rgba(0,0,0,0.65);color:#fff;font-size:10px">✕</button></div>`)
+        .join('');
+      p.querySelectorAll('[data-rm-fu]').forEach((b) => {
+        b.onclick = () => {
+          fuImages.splice(Number(b.getAttribute('data-rm-fu')), 1);
+          paintFuImgs();
+        };
+      });
+    };
+
+    sheet.querySelector('#fuImgFile').onchange = async (e) => {
+      for (const f of [...(e.target.files || [])]) {
+        if (fuImages.length >= 4) break;
+        fuImages.push(await compressImageFile(f, 920, 0.78));
+      }
+      paintFuImgs();
+    };
+
+    sheet.querySelector('#btnSubmitFollowUp').onclick = async (e) => {
+      const btn = e.currentTarget;
+      const content = sheet.querySelector('#fuContent').value.trim();
+      if (!content && fuImages.length === 0) return toast('先写点追评感受或传张图吧');
+      btn.disabled = true;
+      btn.textContent = '发布中...';
+      try {
+        await api('/api/reviews/add-followup', 'POST', {
+          userId: state.currentUser.id,
+          reviewId: rev.id,
+          progressTag: sheet.querySelector('#fuProgressTag').value.trim(),
+          newWatchStatus: sheet.querySelector('#fuNewStatus').value,
+          newAttitude: sheet.querySelector('#fuNewAtt').value,
+          newRating: Number(sheet.querySelector('#fuNewRating').value),
+          content,
+          imageUrls: fuImages,
+          isSpoiler: sheet.querySelector('#fuSpoiler').checked
+        });
+        toast('📌 追评已追加！');
+        await bootstrap();
+        openReviewNoteModal(rev.id);
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = '✅ 发布追评';
+      }
+    };
+  }
+
+  const btnAlso = sheet.querySelector('#btnAlsoReviewMedia');
+  if (btnAlso) {
+    btnAlso.onclick = () => {
+      if (!ensureLoggedIn()) return;
+      const myExisting = state.reviews.find((r) => r.userId === state.currentUser.id && r.mediaId === media.id);
+      openPublishModal(media, myExisting || null);
+    };
+  }
+
+  sheet.querySelector('#btnNoteToggleStickerTray').onclick = () => {
+    if (!ensureLoggedIn()) return;
+    sheet.querySelector('#noteStickerTray').classList.toggle('hidden');
+  };
+
+  sheet.querySelectorAll('[data-note-rx]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!ensureLoggedIn()) return;
+      await api('/api/reactions/toggle', 'POST', {
+        userId: state.currentUser.id,
+        reviewId: rev.id,
+        reactionType: btn.getAttribute('data-note-rx'),
+        codeOrStickerId: btn.getAttribute('data-note-code')
+      });
+      await bootstrap();
+      openReviewNoteModal(rev.id);
+    };
+  });
+
+  const cInput = sheet.querySelector('#noteCommentInput');
+  sheet.querySelectorAll('[data-reply-nick]').forEach((btn) => {
+    btn.onclick = () => {
+      const nick = btn.getAttribute('data-reply-nick');
+      cInput.value = `回复 @${nick} ：`;
+      cInput.focus();
+    };
+  });
+
+  sheet.querySelectorAll('[data-del-comment]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('删除这条评论？')) return;
+      await api('/api/reactions/delete', 'POST', {
+        userId: state.currentUser.id,
+        reactionId: btn.getAttribute('data-del-comment')
+      });
+      await bootstrap();
+      openReviewNoteModal(rev.id);
+    };
+  });
+
+  const submitNoteComment = async () => {
+    if (!ensureLoggedIn()) return;
+    const text = cInput.value.trim();
+    if (!text) return toast('先写句评论吧');
+    await api('/api/reactions/toggle', 'POST', {
+      userId: state.currentUser.id,
+      reviewId: rev.id,
+      reactionType: 'comment',
+      commentText: text
+    });
+    toast('💬 评论已发出');
+    await bootstrap();
+    openReviewNoteModal(rev.id);
+  };
+  sheet.querySelector('#btnNoteSendComment').onclick = submitNoteComment;
+  cInput.onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitNoteComment();
+    }
+  };
 }
 
 // === 模态框管理 ===
