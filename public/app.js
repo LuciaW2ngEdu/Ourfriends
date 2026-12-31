@@ -526,10 +526,23 @@ function syncHeaderUI() {
   }
 }
 
+// 2027 羊年新年横幅：挂 5 天，至北京时间 2027-01-05 23:59:59 自动下线
+const NY_2027_BANNER_EXPIRES_AT = Date.parse('2027-01-05T23:59:59+08:00');
+
+function syncNewYearBanner() {
+  const banner = document.getElementById('newYearBanner');
+  if (!banner) return;
+  const activeWindow = Date.now() <= NY_2027_BANNER_EXPIRES_AT;
+  const dismissed = sessionStorage.getItem('fmd_ny2027_dismissed') === '1';
+  const shouldShow = activeWindow && !dismissed && state.activeTab === 'feed';
+  banner.classList.toggle('hidden', !shouldShow);
+}
+
 function renderActiveTab() {
   document.querySelectorAll('.nav-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
   });
+  syncNewYearBanner();
 
   if (state.activeTab === 'feed') renderFeedTab();
   else if (state.activeTab === 'library') renderLibraryTab();
@@ -3852,5 +3865,19 @@ document.getElementById('modalBackdrop').onclick = (e) => {
 document.getElementById('lightbox').onclick = () => {
   document.getElementById('lightbox').classList.add('hidden');
 };
+
+const btnDismissNy = document.getElementById('btnDismissNyBanner');
+if (btnDismissNy) {
+  btnDismissNy.onclick = () => {
+    sessionStorage.setItem('fmd_ny2027_dismissed', '1');
+    syncNewYearBanner();
+  };
+}
+
+syncNewYearBanner();
+const nyRemainMs = NY_2027_BANNER_EXPIRES_AT - Date.now();
+if (nyRemainMs > 0 && nyRemainMs < 2147483647) {
+  setTimeout(syncNewYearBanner, nyRemainMs + 500);
+}
 
 bootstrap();
