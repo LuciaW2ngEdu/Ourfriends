@@ -1,17 +1,30 @@
 {
-  "name": "友邻小馆 · 朋友间的小豆瓣",
-  "short_name": "友邻小馆",
-  "description": "我们几个人的书影音播客分享、表情包互动与 AI 口味私荐角落",
+  "name": "尝尝咸淡 · 朋友间的小豆瓣",
+  "short_name": "尝尝咸淡",
+  "description": "只属于我们几个人的书影音播客分享与追评小角落",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#F9F8F4",
-  "theme_color": "#2A6B4C",
+  "orientation": "portrait",
+  "background_color": "#F8F7F3",
+  "theme_color": "#F8F7F3",
   "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
     {
       "src": "/icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
+      "purpose": "any"
     }
   ]
 }

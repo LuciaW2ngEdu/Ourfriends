@@ -347,8 +347,11 @@ async function bootstrap() {
 }
 
 function syncHeaderUI() {
-  document.title = `${state.config.clubName || '友邻小馆'} · 朋友间的小豆瓣`;
-  document.getElementById('clubNameText').textContent = state.config.clubName || '友邻小馆';
+  const clubTitle = state.config.clubName || '尝尝咸淡';
+  document.title = `${clubTitle} · 朋友间的小豆瓣`;
+  document.getElementById('clubNameText').textContent = clubTitle;
+  const appleMeta = document.getElementById('appleAppTitleMeta');
+  if (appleMeta) appleMeta.setAttribute('content', clubTitle);
   document.getElementById('clubSubtitleText').textContent =
     state.config.clubSubtitle || '只属于我们几个人的书影音播客小角落';
 
