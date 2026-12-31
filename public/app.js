@@ -32,6 +32,7 @@ const COVER_PALETTES = [
 ];
 
 const AI_PROVIDER_PRESETS = [
+  { name: 'ChatECNU', baseUrl: 'https://chat.ecnu.edu.cn/open/api/v1', model: 'ecnu-plus' },
   { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
   { name: '通义千问 (百炼)', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
   { name: '硅基流动', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },

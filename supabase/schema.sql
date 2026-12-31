@@ -10,6 +10,10 @@ CREATE TABLE IF NOT EXISTS public.club_kv_store (
   updated_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+ALTER TABLE public.club_kv_store ENABLE ROW LEVEL SECURITY;
+GRANT USAGE ON SCHEMA public TO service_role;
+GRANT ALL ON TABLE public.club_kv_store TO service_role;
+
 -- 2. 结构化关系表（供后续扩展海量数据查询与 SQL 统计使用）
 CREATE TABLE IF NOT EXISTS public.profiles (
   id TEXT PRIMARY KEY,
