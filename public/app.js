@@ -1,0 +1,2450 @@
+const CATEGORY_META = {
+  all: { label: '全部', icon: '✨' },
+  movie: { label: '电影', icon: '🎬' },
+  tv: { label: '电视剧', icon: '📺' },
+  variety: { label: '综艺', icon: '🎪' },
+  novel: { label: '小说/网文', icon: '📖' },
+  book: { label: '图书', icon: '📕' },
+  podcast: { label: '播客', icon: '🎙️' },
+  other: { label: '其他', icon: '🔖' }
+};
+
+const STATUS_META = {
+  done: { label: '看完', verb: '看完了' },
+  doing: { label: '在追', verb: '正在追' },
+  wish: { label: '想看', verb: '码住想看' },
+  dropped: { label: '弃坑', verb: '弃坑排雷了' }
+};
+
+const ATTITUDE_META = {
+  recommend: { label: '🌟 强推', cls: 'attitude-recommend' },
+  okay: { label: '👌 可看', cls: 'attitude-okay' },
+  skip: { label: '💣 快逃', cls: 'attitude-skip' }
+};
+
+const COVER_PALETTES = [
+  'linear-gradient(155deg, #2A5C43 0%, #1B3B2B 100%)',
+  'linear-gradient(155deg, #8F4A38 0%, #5B2B1F 100%)',
+  'linear-gradient(155deg, #3A546B 0%, #223342 100%)',
+  'linear-gradient(155deg, #6E5338 0%, #443220 100%)',
+  'linear-gradient(155deg, #5C496B 0%, #372A42 100%)',
+  'linear-gradient(155deg, #2F6168 0%, #1B3B40 100%)'
+];
+
+const AI_PROVIDER_PRESETS = [
+  { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { name: '通义千问 (百炼)', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { name: '硅基流动', baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
+  { name: 'Kimi (月之暗面)', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { name: 'Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash' }
+];
+
+const state = {
+  activeTab: 'feed',
+  feedCategory: 'all',
+  feedSearch: '',
+  libCategory: 'all',
+  libGenre: 'all',
+  libSort: 'score',
+  meStatusFilter: 'all',
+  selectedMonth: '',
+  monthlyStats: null,
+  partySelectedIds: [],
+  partyResult: null,
+  openPickerReviewId: null,
+  revealedSpoilers: new Set(),
+
+  currentUser: null,
+  storageMode: 'local_file',
+  config: {},
+  presetStickers: [],
+  users: [],
+  customStickers: [],
+  mediaItems: [],
+  reviews: [],
+  reactions: [],
+  recommendations: [],
+  tasteProfiles: {},
+  monthlyDigests: {}
+};
+
+// === 工具函数 ===
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function toast(msg) {
+  const wrap = document.getElementById('toastContainer');
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.textContent = msg;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 2600);
+}
+
+async function api(path, method = 'GET', body = null) {
+  const opts = { method, headers: {} };
+  if (body !== null) {
+    opts.headers['Content-Type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const resp = await fetch(path, opts);
+  const data = await resp.json();
+  if (!resp.ok || data.ok === false) {
+    throw new Error(data.error || `请求失败 (${resp.status})`);
+  }
+  return data;
+}
+
+function formatDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${mm}-${dd}`;
+}
+
+function renderStars(rating) {
+  if (!rating) return '';
+  const full = Math.round(Number(rating));
+  return '★'.repeat(full) + '☆'.repeat(Math.max(0, 5 - full));
+}
+
+function getUser(userId) {
+  return state.users.find((u) => u.id === userId) || { nickname: '友邻', avatarColor: '#2A6B4C', avatarUrl: '' };
+}
+
+function getMedia(mediaId) {
+  return state.mediaItems.find((m) => m.id === mediaId) || null;
+}
+
+function renderAvatarHtml(user, cls = 'avatar-md') {
+  const u = user || { nickname: '友', avatarColor: '#2A6B4C' };
+  const initial = (u.nickname || '友').slice(0, 1);
+  if (u.avatarUrl) {
+    return `<span class="${cls}" style="background:${esc(u.avatarColor || '#2A6B4C')}"><img src="${esc(u.avatarUrl)}" alt="${esc(u.nickname)}" /></span>`;
+  }
+  return `<span class="${cls}" style="background:${esc(u.avatarColor || '#2A6B4C')}">${esc(initial)}</span>`;
+}
+
+function hashTitlePalette(title, fallbackIdx = 0) {
+  if (typeof fallbackIdx === 'number') return COVER_PALETTES[Math.abs(fallbackIdx) % COVER_PALETTES.length];
+  let h = 0;
+  for (let i = 0; i < String(title).length; i++) h = (h * 31 + String(title).charCodeAt(i)) | 0;
+  return COVER_PALETTES[Math.abs(h) % COVER_PALETTES.length];
+}
+
+function renderPosterHtml(media, sizeCls = '') {
+  const catLabel = CATEGORY_META[media.category]?.label || '作品';
+  const bg = hashTitlePalette(media.title, media.paletteIndex);
+  const fallbackMarkup = `
+    <div class="editorial-cover" style="background:${bg}">
+      <span class="ed-cat">${esc(catLabel)}</span>
+      <div class="ed-title">${esc(media.title)}</div>
+      <span class="ed-year">${esc(media.releaseYear || '精选')}</span>
+    </div>
+  `;
+  if (media.coverUrl) {
+    return `
+      <div class="poster-box ${sizeCls}">
+        <img src="${esc(media.coverUrl)}" alt="${esc(media.title)}" loading="lazy"
+             onerror="this.style.display='none';this.nextElementSibling.classList.remove('hidden');" />
+        <div class="editorial-cover hidden" style="background:${bg}">
+          <span class="ed-cat">${esc(catLabel)}</span>
+          <div class="ed-title">${esc(media.title)}</div>
+          <span class="ed-year">${esc(media.releaseYear || '精选')}</span>
+        </div>
+      </div>
+    `;
+  }
+  return `<div class="poster-box ${sizeCls}">${fallbackMarkup}</div>`;
+}
+
+// 浏览器端图片自动压缩为轻量 WebP（大幅节省云端空间与微信加载流量）
+async function compressImageFile(file, maxWidth = 920, quality = 0.8) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('读取图片失败'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('不支持的图片格式'));
+      img.onload = () => {
+        let w = img.width;
+        let h = img.height;
+        if (w > maxWidth) {
+          h = Math.round((h * maxWidth) / w);
+          w = maxWidth;
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        let dataUrl = canvas.toDataURL('image/webp', quality);
+        if (!dataUrl.startsWith('data:image/webp')) {
+          dataUrl = canvas.toDataURL('image/jpeg', quality);
+        }
+        resolve(dataUrl);
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+// === 初始化与状态刷新 ===
+async function bootstrap() {
+  try {
+    const data = await api('/api/bootstrap');
+    state.storageMode = data.storageMode;
+    state.config = data.config || {};
+    state.presetStickers = data.presetStickers || [];
+    state.users = data.users || [];
+    state.customStickers = data.customStickers || [];
+    state.mediaItems = data.mediaItems || [];
+    state.reviews = data.reviews || [];
+    state.reactions = data.reactions || [];
+    state.recommendations = data.recommendations || [];
+    state.tasteProfiles = data.tasteProfiles || {};
+    state.monthlyDigests = data.monthlyDigests || {};
+
+    // 恢复已登录账号；若处于初始体验模式则默认进入「小馆主」方便立即体验
+    const savedUserId = localStorage.getItem('fmd_user_id');
+    const matched = state.users.find((u) => u.id === savedUserId);
+    if (matched) {
+      state.currentUser = matched;
+    } else if (state.config.isDemoSeeded && state.users.length > 0) {
+      state.currentUser = state.users[0];
+      localStorage.setItem('fmd_user_id', state.currentUser.id);
+    } else {
+      state.currentUser = null;
+    }
+
+    if (state.partySelectedIds.length === 0 && state.users.length >= 2) {
+      state.partySelectedIds = state.users.slice(0, 3).map((u) => u.id);
+    }
+
+    syncHeaderUI();
+    renderActiveTab();
+  } catch (err) {
+    document.getElementById('mainContent').innerHTML =
+      `<div class="empty-state">加载失败：${esc(err.message)}</div>`;
+  }
+}
+
+function syncHeaderUI() {
+  document.title = `${state.config.clubName || '友邻小馆'} · 朋友间的小豆瓣`;
+  document.getElementById('clubNameText').textContent = state.config.clubName || '友邻小馆';
+  document.getElementById('clubSubtitleText').textContent =
+    state.config.clubSubtitle || '只属于我们几个人的书影音播客小角落';
+
+  const demoBadge = document.getElementById('demoBadge');
+  const demoBar = document.getElementById('demoSwitcherBar');
+  if (state.config.isDemoSeeded) {
+    demoBadge.classList.remove('hidden');
+    demoBar.classList.remove('hidden');
+    const chipsContainer = document.getElementById('demoUserChips');
+    chipsContainer.innerHTML = state.users
+      .map(
+        (u) => `
+        <button class="demo-chip ${state.currentUser?.id === u.id ? 'active' : ''}" data-demo-uid="${esc(u.id)}">
+          ${esc(u.nickname)}
+        </button>`
+      )
+      .join('');
+    chipsContainer.querySelectorAll('[data-demo-uid]').forEach((btn) => {
+      btn.onclick = async () => {
+        const uid = btn.getAttribute('data-demo-uid');
+        const res = await api('/api/auth/login', 'POST', { demoSwitchUserId: uid });
+        state.currentUser = res.user;
+        localStorage.setItem('fmd_user_id', res.user.id);
+        toast(`已切换至「${res.user.nickname}」视角`);
+        syncHeaderUI();
+        renderActiveTab();
+      };
+    });
+  } else {
+    demoBadge.classList.add('hidden');
+    demoBar.classList.add('hidden');
+  }
+
+  const avEl = document.getElementById('headerAvatar');
+  const nameEl = document.getElementById('headerNickname');
+  if (state.currentUser) {
+    avEl.style.background = state.currentUser.avatarColor || '#2A6B4C';
+    avEl.innerHTML = state.currentUser.avatarUrl
+      ? `<img src="${esc(state.currentUser.avatarUrl)}" alt="av" />`
+      : esc(state.currentUser.nickname.slice(0, 1));
+    nameEl.textContent = state.currentUser.nickname;
+  } else {
+    avEl.style.background = '#8E938B';
+    avEl.textContent = '?';
+    nameEl.textContent = '登录/加入';
+  }
+
+  // 待吃安利箱未读红点
+  const redDot = document.getElementById('inboxRedDot');
+  const pendingCount = state.currentUser
+    ? state.recommendations.filter((r) => r.toUserId === state.currentUser.id && r.status === 'pending').length
+    : 0;
+  if (pendingCount > 0) {
+    redDot.textContent = String(pendingCount);
+    redDot.classList.remove('hidden');
+  } else {
+    redDot.classList.add('hidden');
+  }
+}
+
+function renderActiveTab() {
+  document.querySelectorAll('.nav-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-tab') === state.activeTab);
+  });
+
+  if (state.activeTab === 'feed') renderFeedTab();
+  else if (state.activeTab === 'library') renderLibraryTab();
+  else if (state.activeTab === 'monthly') renderMonthlyTab();
+  else if (state.activeTab === 'me') renderMeTab();
+}
+
+// === Tab 1: 动态广场 ===
+function renderFeedTab() {
+  const main = document.getElementById('mainContent');
+  const catButtons = Object.entries(CATEGORY_META)
+    .filter(([k]) => k !== 'other')
+    .map(
+      ([k, v]) => `
+      <button class="pill-btn ${state.feedCategory === k ? 'active' : ''}" data-feed-cat="${k}">
+        ${v.icon} ${v.label}
+      </button>`
+    )
+    .join('');
+
+  const q = state.feedSearch.trim().toLowerCase();
+  const sortedReviews = [...state.reviews].sort((a, b) =>
+    String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt))
+  );
+
+  const filtered = sortedReviews.filter((rev) => {
+    const media = getMedia(rev.mediaId);
+    if (!media) return false;
+    if (state.feedCategory !== 'all' && media.category !== state.feedCategory) return false;
+    if (!q) return true;
+    const u = getUser(rev.userId);
+    const hay = [
+      media.title,
+      media.creator,
+      media.regionLanguage,
+      ...(media.genres || []),
+      u.nickname,
+      rev.content
+    ]
+      .join(' ')
+      .toLowerCase();
+    return hay.includes(q);
+  });
+
+  const cardsHtml = filtered.length
+    ? filtered.map((rev) => renderReviewCardHtml(rev, { showMediaSnippet: true })).join('')
+    : `<div class="empty-state">
+         <p style="margin:0 0 10px;font-size:15px;color:var(--text-secondary)">还没有符合条件的动态记录</p>
+         <button class="btn-primary" id="btnEmptyPublish">＋ 记下第一笔书影音或播客</button>
+       </div>`;
+
+  main.innerHTML = `
+    <div class="filter-bar">${catButtons}</div>
+    <div class="search-row">
+      <input id="feedSearchInput" class="search-input" type="search"
+             placeholder="搜作品名、题材、国家、朋友昵称或评语..." value="${esc(state.feedSearch)}" />
+    </div>
+    <div class="feed-list">${cardsHtml}</div>
+  `;
+
+  main.querySelectorAll('[data-feed-cat]').forEach((btn) => {
+    btn.onclick = () => {
+      state.feedCategory = btn.getAttribute('data-feed-cat');
+      renderFeedTab();
+    };
+  });
+
+  const sInput = document.getElementById('feedSearchInput');
+  sInput.oninput = (e) => {
+    state.feedSearch = e.target.value;
+    renderFeedTab();
+    const nextInput = document.getElementById('feedSearchInput');
+    if (nextInput) {
+      nextInput.focus();
+      nextInput.setSelectionRange(nextInput.value.length, nextInput.value.length);
+    }
+  };
+
+  const emptyBtn = document.getElementById('btnEmptyPublish');
+  if (emptyBtn) emptyBtn.onclick = () => openPublishModal();
+
+  bindReviewCardEvents(main);
+}
+
+function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
+  const user = getUser(rev.userId);
+  const media = getMedia(rev.mediaId);
+  if (!media) return '';
+
+  const statusInfo = STATUS_META[rev.watchStatus] || STATUS_META.done;
+  const attInfo = rev.attitude ? ATTITUDE_META[rev.attitude] : null;
+  const coReviewsCount = state.reviews.filter((r) => r.mediaId === media.id).length;
+  const isMine = state.currentUser?.id === rev.userId;
+
+  // 聚合此评价下的贴纸与跟评
+  const revReactions = state.reactions.filter((rx) => rx.reviewId === rev.id);
+  const stickerGroups = new Map();
+  const comments = [];
+  for (const rx of revReactions) {
+    if (rx.reactionType === 'comment') {
+      comments.push(rx);
+    } else {
+      const gKey = `${rx.reactionType}::${rx.codeOrStickerId}`;
+      if (!stickerGroups.has(gKey)) {
+        stickerGroups.set(gKey, {
+          type: rx.reactionType,
+          code: rx.codeOrStickerId,
+          userIds: []
+        });
+      }
+      stickerGroups.get(gKey).userIds.push(rx.userId);
+    }
+  }
+
+  const stickerPillsHtml = [...stickerGroups.values()]
+    .map((g) => {
+      const mine = state.currentUser && g.userIds.includes(state.currentUser.id);
+      const whoNames = g.userIds.map((id) => getUser(id).nickname).join('、');
+      if (g.type === 'preset') {
+        const preset = state.presetStickers.find((p) => p.code === g.code) || {
+          emoji: '✨',
+          label: g.code,
+          bg: '#F1EFE9',
+          text: '#333'
+        };
+        return `
+          <button class="sticker-pill ${mine ? 'mine' : ''}"
+                  style="background:${preset.bg};color:${preset.text}"
+                  title="${esc(whoNames)} 贴了此印章"
+                  data-toggle-rx="${esc(rev.id)}" data-rx-type="preset" data-rx-code="${esc(g.code)}">
+            <span>${preset.emoji}</span>
+            <span>${esc(preset.label)}</span>
+            <strong>${g.userIds.length}</strong>
+          </button>`;
+      }
+      const cStk = state.customStickers.find((s) => s.id === g.code);
+      if (!cStk) return '';
+      return `
+        <button class="sticker-pill ${mine ? 'mine' : ''}"
+                style="background:#F3F2EE;color:#1F221E"
+                title="${esc(whoNames)} 贴了「${esc(cStk.name)}」"
+                data-toggle-rx="${esc(rev.id)}" data-rx-type="sticker" data-rx-code="${esc(g.code)}">
+          <img class="custom-stk-img" src="${esc(cStk.imageUrl)}" alt="${esc(cStk.name)}" />
+          <span>${esc(cStk.name)}</span>
+          <strong>${g.userIds.length}</strong>
+        </button>`;
+    })
+    .join('');
+
+  const isRevealed = state.revealedSpoilers.has(rev.id);
+  const spoilerCls = rev.isSpoiler ? `spoiler-masked ${isRevealed ? 'revealed' : ''}` : '';
+
+  const imagesHtml = Array.isArray(rev.imageUrls) && rev.imageUrls.length > 0
+    ? `<div class="review-images">
+         ${rev.imageUrls.map((u) => `<img src="${esc(u)}" alt="配图" data-zoom-img="${esc(u)}" />`).join('')}
+       </div>`
+    : '';
+
+  const pickerOpen = state.openPickerReviewId === rev.id;
+  const pickerHtml = pickerOpen ? renderStickerPickerHtml(rev.id) : '';
+
+  const commentsHtml = comments.length > 0
+    ? `<div class="comment-list">
+         ${comments
+           .map((c) => {
+             const cu = getUser(c.userId);
+             return `<div class="comment-item"><span class="comment-author">${esc(cu.nickname)}：</span>${esc(c.commentText)}</div>`;
+           })
+           .join('')}
+       </div>`
+    : '';
+
+  return `
+    <article class="card">
+      <div class="feed-header">
+        <div class="feed-user">
+          ${renderAvatarHtml(user, 'avatar-md')}
+          <div class="feed-user-meta">
+            <div class="feed-user-line">
+              <span class="user-name">${esc(user.nickname)}</span>
+              <span class="status-verb">${esc(statusInfo.verb)}</span>
+              ${attInfo ? `<span class="attitude-badge ${attInfo.cls}">${attInfo.label}</span>` : ''}
+              ${rev.rating ? `<span class="stars-inline">${renderStars(rev.rating)}</span>` : ''}
+            </div>
+            <span class="time-text">${formatDate(rev.updatedAt || rev.createdAt)}</span>
+          </div>
+        </div>
+        ${isMine ? `<button class="btn-secondary" style="padding:4px 10px;font-size:12px" data-edit-rev="${esc(rev.id)}">编辑</button>` : ''}
+      </div>
+
+      ${showMediaSnippet ? `
+      <div class="media-snippet" data-open-media="${esc(media.id)}">
+        ${renderPosterHtml(media)}
+        <div class="media-snippet-info">
+          <div class="media-title-row">
+            <span class="cat-tag">${esc(CATEGORY_META[media.category]?.label || '作品')}</span>
+            <span class="media-title">${esc(media.title)}</span>
+          </div>
+          <div class="media-meta-line">
+            ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · ') || '点击查看条目详情')}
+          </div>
+          <div class="genre-chips">
+            ${(media.genres || []).slice(0, 4).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}
+          </div>
+          <div class="co-review-hint">
+            👥 圈内共 ${coReviewsCount} 人记录过 · 查看同条目全部评价 →
+          </div>
+        </div>
+      </div>` : ''}
+
+      ${(rev.content || imagesHtml) ? `
+      <div class="review-body ${spoilerCls}" id="revBody_${esc(rev.id)}">
+        ${rev.isSpoiler ? `<div class="spoiler-banner" data-reveal-spoiler="${esc(rev.id)}">⚠️ 含剧透预警 · ${isRevealed ? '点击重新折叠' : '点击拨开毛玻璃查看'}</div>` : ''}
+        <div class="spoiler-inner">
+          ${rev.content ? `<p class="review-text">${esc(rev.content)}</p>` : ''}
+          ${imagesHtml}
+        </div>
+      </div>` : ''}
+
+      ${commentsHtml}
+
+      <div class="reaction-bar">
+        ${stickerPillsHtml}
+        <button class="add-reaction-btn" data-open-picker="${esc(rev.id)}">
+          😊 ${pickerOpen ? '收起面板' : '贴表情 / 吐槽'}
+        </button>
+      </div>
+      ${pickerHtml}
+    </article>
+  `;
+}
+
+function renderStickerPickerHtml(reviewId) {
+  const presets = state.presetStickers
+    .map(
+      (p) => `
+      <button class="sticker-pill" style="background:${p.bg};color:${p.text}"
+              data-toggle-rx="${esc(reviewId)}" data-rx-type="preset" data-rx-code="${esc(p.code)}">
+        <span>${p.emoji}</span><span>${esc(p.label)}</span>
+      </button>`
+    )
+    .join('');
+
+  const customs = state.customStickers
+    .map(
+      (s) => `
+      <button class="sticker-pill" style="background:#fff;color:#1F221E"
+              data-toggle-rx="${esc(reviewId)}" data-rx-type="sticker" data-rx-code="${esc(s.id)}">
+        <img class="custom-stk-img" src="${esc(s.imageUrl)}" alt="${esc(s.name)}" />
+        <span>${esc(s.name)}</span>
+      </button>`
+    )
+    .join('');
+
+  return `
+    <div class="sticker-picker-tray">
+      <div class="picker-grid">
+        ${presets}
+        ${customs}
+      </div>
+      <div class="inline-reply-row">
+        <input type="text" placeholder="在这条评价下顺手吐槽或附议一句..." id="replyInput_${esc(reviewId)}" />
+        <button class="btn-primary" style="padding:6px 12px;font-size:12.5px" data-send-reply="${esc(reviewId)}">发送</button>
+      </div>
+    </div>
+  `;
+}
+
+function bindReviewCardEvents(container, onAfterMutation = null) {
+  const refresh = onAfterMutation || (() => bootstrap());
+
+  container.querySelectorAll('[data-open-media]').forEach((el) => {
+    el.onclick = () => openMediaDetailModal(el.getAttribute('data-open-media'));
+  });
+
+  container.querySelectorAll('[data-reveal-spoiler]').forEach((el) => {
+    el.onclick = () => {
+      const id = el.getAttribute('data-reveal-spoiler');
+      if (state.revealedSpoilers.has(id)) state.revealedSpoilers.delete(id);
+      else state.revealedSpoilers.add(id);
+      if (onAfterMutation) onAfterMutation();
+      else renderActiveTab();
+    };
+  });
+
+  container.querySelectorAll('[data-zoom-img]').forEach((img) => {
+    img.onclick = (e) => {
+      e.stopPropagation();
+      const lb = document.getElementById('lightbox');
+      document.getElementById('lightboxImg').src = img.getAttribute('data-zoom-img');
+      lb.classList.remove('hidden');
+    };
+  });
+
+  container.querySelectorAll('[data-open-picker]').forEach((btn) => {
+    btn.onclick = () => {
+      if (!ensureLoggedIn()) return;
+      const revId = btn.getAttribute('data-open-picker');
+      state.openPickerReviewId = state.openPickerReviewId === revId ? null : revId;
+      if (onAfterMutation) onAfterMutation();
+      else renderActiveTab();
+    };
+  });
+
+  container.querySelectorAll('[data-toggle-rx]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!ensureLoggedIn()) return;
+      const reviewId = btn.getAttribute('data-toggle-rx');
+      const reactionType = btn.getAttribute('data-rx-type');
+      const codeOrStickerId = btn.getAttribute('data-rx-code');
+      try {
+        await api('/api/reactions/toggle', 'POST', {
+          userId: state.currentUser.id,
+          reviewId,
+          reactionType,
+          codeOrStickerId
+        });
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
+
+  container.querySelectorAll('[data-send-reply]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!ensureLoggedIn()) return;
+      const reviewId = btn.getAttribute('data-send-reply');
+      const input = container.querySelector(`#replyInput_${reviewId}`);
+      const text = input?.value.trim();
+      if (!text) return toast('先写句回复吧');
+      try {
+        await api('/api/reactions/toggle', 'POST', {
+          userId: state.currentUser.id,
+          reviewId,
+          reactionType: 'comment',
+          commentText: text
+        });
+        state.openPickerReviewId = null;
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
+
+  container.querySelectorAll('[data-edit-rev]').forEach((btn) => {
+    btn.onclick = () => {
+      const rev = state.reviews.find((r) => r.id === btn.getAttribute('data-edit-rev'));
+      if (!rev) return;
+      const media = getMedia(rev.mediaId);
+      openPublishModal(media, rev);
+    };
+  });
+}
+
+// === Tab 2: 共享片单库（按作品去重聚合）===
+function renderLibraryTab() {
+  const main = document.getElementById('mainContent');
+
+  // 收集全部出现过的题材标签
+  const allGenres = new Set();
+  state.mediaItems.forEach((m) => (m.genres || []).forEach((g) => allGenres.add(g)));
+
+  const enrichedItems = state.mediaItems.map((m) => {
+    const revs = state.reviews.filter((r) => r.mediaId === m.id);
+    const rated = revs.filter((r) => r.rating > 0);
+    const avg = rated.length
+      ? Number((rated.reduce((s, r) => s + r.rating, 0) / rated.length).toFixed(1))
+      : 0;
+    return { media: m, revs, avg };
+  });
+
+  const filtered = enrichedItems
+    .filter(({ media }) => {
+      if (state.libCategory !== 'all' && media.category !== state.libCategory) return false;
+      if (state.libGenre !== 'all' && !(media.genres || []).includes(state.libGenre)) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      if (state.libSort === 'count') return b.revs.length - a.revs.length || b.avg - a.avg;
+      if (state.libSort === 'recent') return String(b.media.createdAt).localeCompare(String(a.media.createdAt));
+      return b.avg - a.avg || b.revs.length - a.revs.length;
+    });
+
+  const catPills = Object.entries(CATEGORY_META)
+    .filter(([k]) => k !== 'other')
+    .map(
+      ([k, v]) => `
+      <button class="pill-btn ${state.libCategory === k ? 'active' : ''}" data-lib-cat="${k}">
+        ${v.icon} ${v.label}
+      </button>`
+    )
+    .join('');
+
+  const gridHtml = filtered.length
+    ? `<div class="library-grid">
+         ${filtered
+           .map(({ media, revs, avg }) => {
+             const avatars = revs
+               .slice(0, 4)
+               .map((r) => {
+                 const u = getUser(r.userId);
+                 return `<span class="tiny-av" style="background:${esc(u.avatarColor || '#2A6B4C')}">${esc(u.nickname.slice(0, 1))}</span>`;
+               })
+               .join('');
+             return `
+               <div class="lib-card" data-open-media="${esc(media.id)}">
+                 ${renderPosterHtml(media, 'grid-poster')}
+                 <div class="lib-title">${esc(media.title)}</div>
+                 <div class="lib-sub">
+                   <span style="color:var(--star-gold);font-weight:700">${avg ? `★ ${avg}` : '待打分'}</span>
+                   <div class="avatar-stack">${avatars}</div>
+                 </div>
+               </div>`;
+           })
+           .join('')}
+       </div>`
+    : `<div class="empty-state">该筛选条件下还没有收录作品哦</div>`;
+
+  main.innerHTML = `
+    <div class="filter-bar">${catPills}</div>
+    <div class="form-row-2" style="margin:8px 0 14px">
+      <select id="libGenreSelect" class="form-select" style="padding:7px 10px;font-size:13px">
+        <option value="all">全部题材标签 (${allGenres.size})</option>
+        ${[...allGenres]
+          .map((g) => `<option value="${esc(g)}" ${state.libGenre === g ? 'selected' : ''}>题材：${esc(g)}</option>`)
+          .join('')}
+      </select>
+      <select id="libSortSelect" class="form-select" style="padding:7px 10px;font-size:13px">
+        <option value="score" ${state.libSort === 'score' ? 'selected' : ''}>按圈内评分最高</option>
+        <option value="count" ${state.libSort === 'count' ? 'selected' : ''}>按最多好友记录</option>
+        <option value="recent" ${state.libSort === 'recent' ? 'selected' : ''}>按最新收录时间</option>
+      </select>
+    </div>
+    ${gridHtml}
+  `;
+
+  main.querySelectorAll('[data-lib-cat]').forEach((btn) => {
+    btn.onclick = () => {
+      state.libCategory = btn.getAttribute('data-lib-cat');
+      renderLibraryTab();
+    };
+  });
+
+  document.getElementById('libGenreSelect').onchange = (e) => {
+    state.libGenre = e.target.value;
+    renderLibraryTab();
+  };
+  document.getElementById('libSortSelect').onchange = (e) => {
+    state.libSort = e.target.value;
+    renderLibraryTab();
+  };
+  main.querySelectorAll('[data-open-media]').forEach((card) => {
+    card.onclick = () => openMediaDetailModal(card.getAttribute('data-open-media'));
+  });
+}
+
+// === Tab 3: 月榜与 AI 灵感中心 ===
+async function renderMonthlyTab() {
+  const main = document.getElementById('mainContent');
+  if (!state.selectedMonth) {
+    // 默认选最近一个有记录的月份
+    const latestRev = [...state.reviews].sort((a, b) =>
+      String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt))
+    )[0];
+    state.selectedMonth = latestRev
+      ? String(latestRev.updatedAt || latestRev.createdAt).slice(0, 7)
+      : new Date().toISOString().slice(0, 7);
+  }
+
+  main.innerHTML = `<div class="loading-state">正在统计小馆榜单...</div>`;
+  try {
+    const res = await api(`/api/monthly?month=${encodeURIComponent(state.selectedMonth)}`);
+    const stats = res.stats;
+    state.monthlyStats = stats;
+
+    const monthOptions = [
+      ...stats.availableMonths.map(
+        (m) => `<option value="${esc(m)}" ${state.selectedMonth === m ? 'selected' : ''}>📅 ${esc(m)} 月度榜单</option>`
+      ),
+      `<option value="all" ${state.selectedMonth === 'all' ? 'selected' : ''}>🌟 全时段总榜</option>`
+    ].join('');
+
+    const digestText =
+      stats.digestComment?.text ||
+      '点击下方「AI 撰写月评」，让 AI 主编根据本月大家的打分与吐槽生成专属朋友圈观察语！';
+
+    const consensusHtml = stats.consensusTop.length
+      ? stats.consensusTop
+          .map(
+            (item, idx) => `
+          <div class="rank-row" data-open-media="${esc(item.mediaId)}">
+            <span class="rank-num ${idx < 3 ? `top${idx + 1}` : ''}">${idx + 1}</span>
+            <div style="flex:1;min-width:0">
+              <div style="font-weight:650;font-size:14px">${esc(item.title)}
+                <span class="cat-tag" style="margin-left:4px">${esc(CATEGORY_META[item.category]?.label || '')}</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-muted)">
+                ${item.recommendCount} 人强推 · 共 ${item.reviewCount} 位友邻记录
+              </div>
+            </div>
+            <div style="color:var(--star-gold);font-weight:700;font-size:14px">
+              ${item.avgRating ? `★ ${item.avgRating}` : '强推'}
+            </div>
+          </div>`
+          )
+          .join('')
+      : `<div style="color:var(--text-muted);font-size:13px;padding:10px 0">该月份暂无高分作品记录</div>`;
+
+    const controversyHtml = stats.controversyTop.length
+      ? stats.controversyTop
+          .map(
+            (item) => `
+          <div class="rank-row" data-open-media="${esc(item.mediaId)}">
+            <span class="rank-num" style="background:#FEE2E2;color:#991B1B">⚡</span>
+            <div style="flex:1;min-width:0">
+              <div style="font-weight:650;font-size:14px">${esc(item.title)}</div>
+              <div style="font-size:12px;color:var(--text-secondary)">
+                ${item.reviewers.map((r) => `${esc(r.nickname)}(${r.rating ? r.rating + '★' : '未打分'})`).join(' vs ')}
+              </div>
+            </div>
+            <span class="attitude-badge attitude-skip">分差 ${item.spread} 星</span>
+          </div>`
+          )
+          .join('')
+      : `<div style="color:var(--text-muted);font-size:13px;padding:8px 0">本月大家出奇一致，还没有吵起来的分歧作品～</div>`;
+
+    const activeUsersHtml = stats.activeUsers.length
+      ? `<div style="display:flex;flex-wrap:wrap;gap:10px">
+           ${stats.activeUsers
+             .map(
+               (u, i) => `
+             <div style="display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:12px;background:var(--bg-page);border:1px solid var(--border-light)">
+               ${renderAvatarHtml(u, 'mini-avatar')}
+               <div>
+                 <div style="font-size:13px;font-weight:650">${i === 0 ? '👑 ' : ''}${esc(u.nickname)}</div>
+                 <div style="font-size:11.5px;color:var(--text-muted)">记录 ${u.count} 部</div>
+               </div>
+             </div>`
+             )
+             .join('')}
+         </div>`
+      : `<div style="color:var(--text-muted);font-size:13px">暂无打卡记录</div>`;
+
+    // 聚会多人选片区
+    const partyUserPills = state.users
+      .map((u) => {
+        const sel = state.partySelectedIds.includes(u.id);
+        return `
+          <button class="seg-item ${sel ? 'active' : ''}" data-party-uid="${esc(u.id)}">
+            ${esc(u.nickname)}
+          </button>`;
+      })
+      .join('');
+
+    const partyResultHtml = state.partyResult
+      ? `<div style="margin-top:12px;padding:12px;border-radius:12px;background:var(--bg-page);border:1px solid var(--border-light)">
+           <div style="font-weight:700;font-size:13.5px;color:var(--accent);margin-bottom:8px">✨ ${esc(state.partyResult.headline)}</div>
+           ${(state.partyResult.picks || [])
+             .map(
+               (p) => `
+             <div style="padding:7px 0;border-top:1px dashed var(--border-light)">
+               <div style="font-weight:650;font-size:14px">《${esc(p.title)}》 <span class="cat-tag">${esc(CATEGORY_META[p.category]?.label || p.category)}</span></div>
+               <div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px">${esc(p.reason)}</div>
+             </div>`
+             )
+             .join('')}
+         </div>`
+      : '';
+
+    main.innerHTML = `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px">
+        <select id="monthPickerSelect" class="form-select" style="flex:1;font-weight:650">
+          ${monthOptions}
+        </select>
+        <button id="btnExportPoster" class="btn-primary" style="white-space:nowrap">📸 导出月报长图</button>
+      </div>
+
+      <div class="digest-box">
+        <div class="section-title" style="margin-bottom:6px">
+          <span>🎙️ 小馆月刊 · AI 观察室</span>
+          <button id="btnGenDigest" class="btn-secondary" style="padding:4px 10px;font-size:12px;background:#fff">✨ AI 撰写月评</button>
+        </div>
+        <p style="margin:0;font-size:13.5px;color:var(--text-main);line-height:1.6">${esc(digestText)}</p>
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <h3 class="section-title">🏆 圈内共识好物榜</h3>
+        ${consensusHtml}
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <h3 class="section-title">⚡ 友邻分歧辩论榜</h3>
+        ${controversyHtml}
+      </div>
+
+      <div class="card" style="margin-bottom:14px">
+        <h3 class="section-title">🐝 阅片读书劳模榜</h3>
+        ${activeUsersHtml}
+      </div>
+
+      <div class="card">
+        <h3 class="section-title">🍿 AI 聚会选片终结者</h3>
+        <p style="margin:0 0 10px;font-size:12.5px;color:var(--text-secondary)">
+          周末聚餐不知道合看什么？勾选在场的好友，AI 会避开大家已看过的条目并算出你们口味的最大公约数：
+        </p>
+        <div class="seg-group" style="margin-bottom:10px">${partyUserPills}</div>
+        <div style="display:flex;gap:8px">
+          <input id="partySceneInput" class="form-input" placeholder="可选场景：如 吃火锅配的爆笑下饭片..." />
+          <button id="btnRunPartyAi" class="btn-primary" style="white-space:nowrap">✨ 求推荐</button>
+        </div>
+        ${partyResultHtml}
+      </div>
+    `;
+
+    document.getElementById('monthPickerSelect').onchange = (e) => {
+      state.selectedMonth = e.target.value;
+      renderMonthlyTab();
+    };
+
+    document.getElementById('btnGenDigest').onclick = async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      btn.textContent = 'AI 思考中...';
+      try {
+        await api('/api/ai/monthly-digest', 'POST', { month: state.selectedMonth });
+        toast('月度观察语已更新');
+        renderMonthlyTab();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = '✨ AI 撰写月评';
+      }
+    };
+
+    document.getElementById('btnExportPoster').onclick = () => exportMonthlyPosterImage(stats);
+
+    main.querySelectorAll('[data-open-media]').forEach((row) => {
+      row.onclick = () => openMediaDetailModal(row.getAttribute('data-open-media'));
+    });
+
+    main.querySelectorAll('[data-party-uid]').forEach((btn) => {
+      btn.onclick = () => {
+        const id = btn.getAttribute('data-party-uid');
+        if (state.partySelectedIds.includes(id)) {
+          state.partySelectedIds = state.partySelectedIds.filter((x) => x !== id);
+        } else {
+          state.partySelectedIds.push(id);
+        }
+        renderMonthlyTab();
+      };
+    });
+
+    document.getElementById('btnRunPartyAi').onclick = async (e) => {
+      const btn = e.currentTarget;
+      if (state.partySelectedIds.length < 2) return toast('请至少勾选 2 位在场朋友');
+      const sceneNote = document.getElementById('partySceneInput').value.trim();
+      btn.disabled = true;
+      btn.textContent = 'AI 合算中...';
+      try {
+        const r = await api('/api/ai/party', 'POST', {
+          userIds: state.partySelectedIds,
+          sceneNote
+        });
+        state.partyResult = r.result;
+        renderMonthlyTab();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false;
+        btn.textContent = '✨ 求推荐';
+      }
+    };
+  } catch (err) {
+    main.innerHTML = `<div class="empty-state">加载月榜失败：${esc(err.message)}</div>`;
+  }
+}
+
+// 使用 Canvas 绘制高清「朋友圈月刊分享海报」供保存发微信群
+function exportMonthlyPosterImage(stats) {
+  const canvas = document.createElement('canvas');
+  const W = 720;
+  const H = 1040;
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d');
+
+  // 纸感底色
+  ctx.fillStyle = '#F7F5EE';
+  ctx.fillRect(0, 0, W, H);
+
+  // 顶部松石绿报头
+  ctx.fillStyle = '#2A6B4C';
+  ctx.fillRect(36, 36, W - 72, 148);
+
+  ctx.fillStyle = '#FAF9F5';
+  ctx.font = 'bold 34px "PingFang SC", sans-serif';
+  ctx.fillText(`${state.config.clubName || '友邻小馆'} · 月度书影音月刊`, 68, 98);
+  ctx.font = '20px "PingFang SC", sans-serif';
+  ctx.fillStyle = '#CFE6D9';
+  const periodLabel = stats.month === 'all' ? '全时段精选总榜' : `${stats.month} 月度朋友圈精神食粮盘点`;
+  ctx.fillText(`${periodLabel}  |  本月共 ${stats.totalActivities} 条友邻记录`, 68, 144);
+
+  // AI 观察语框
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(36, 208, W - 72, 175);
+  ctx.strokeStyle = '#DCE3DC';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(36, 208, W - 72, 175);
+
+  ctx.fillStyle = '#2A6B4C';
+  ctx.font = 'bold 20px "PingFang SC", sans-serif';
+  ctx.fillText('🎙️ 本月圈子观察', 64, 246);
+
+  ctx.fillStyle = '#2D312B';
+  ctx.font = '18px "PingFang SC", sans-serif';
+  const digest = stats.digestComment?.text || '愿我们永远有好书好剧好播客可聊，绝不踩雷！';
+  wrapCanvasText(ctx, digest, 64, 282, W - 128, 28, 3);
+
+  // 共识神作 Top 4
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(36, 406, W - 72, 390);
+  ctx.strokeRect(36, 406, W - 72, 390);
+
+  ctx.fillStyle = '#1F221E';
+  ctx.font = 'bold 22px "PingFang SC", sans-serif';
+  ctx.fillText('🏆 圈内共识高分好物榜', 64, 450);
+
+  const topItems = stats.consensusTop.slice(0, 4);
+  if (topItems.length === 0) {
+    ctx.fillStyle = '#8E938B';
+    ctx.font = '18px "PingFang SC", sans-serif';
+    ctx.fillText('本月大家还在蓄力看片中～', 64, 505);
+  } else {
+    topItems.forEach((it, idx) => {
+      const y = 505 + idx * 74;
+      ctx.fillStyle = idx === 0 ? '#FDE68A' : '#EFECE4';
+      ctx.fillRect(64, y - 28, 38, 38);
+      ctx.fillStyle = '#1F221E';
+      ctx.font = 'bold 20px "PingFang SC", sans-serif';
+      ctx.fillText(String(idx + 1), 77, y - 2);
+
+      const cat = CATEGORY_META[it.category]?.label || '作品';
+      ctx.font = 'bold 21px "PingFang SC", sans-serif';
+      ctx.fillText(`《${it.title.slice(0, 16)}》`, 118, y - 4);
+      ctx.font = '16px "PingFang SC", sans-serif';
+      ctx.fillStyle = '#6B7068';
+      ctx.fillText(`${cat} · ${it.recommendCount}人强推 / ${it.reviewCount}人记录`, 124, y + 22);
+
+      ctx.fillStyle = '#D9822B';
+      ctx.font = 'bold 22px "PingFang SC", sans-serif';
+      ctx.fillText(it.avgRating ? `★ ${it.avgRating}` : '强推', W - 150, y);
+    });
+  }
+
+  // 劳模榜底部卡
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(36, 818, W - 72, 140);
+  ctx.strokeRect(36, 818, W - 72, 140);
+  ctx.fillStyle = '#1F221E';
+  ctx.font = 'bold 21px "PingFang SC", sans-serif';
+  ctx.fillText('🐝 本月精神食粮劳模', 64, 860);
+
+  ctx.font = '19px "PingFang SC", sans-serif';
+  ctx.fillStyle = '#2A6B4C';
+  const mvpLine = stats.activeUsers.length
+    ? stats.activeUsers.map((u, i) => `${i === 0 ? '👑 ' : ''}${u.nickname} (${u.count}部)`).join('   ·   ')
+    : '虚位以待';
+  ctx.fillText(mvpLine.slice(0, 38), 64, 910);
+
+  ctx.fillStyle = '#8E938B';
+  ctx.font = '15px "PingFang SC", sans-serif';
+  ctx.fillText('Generated by 友邻小馆 · 朋友间的私密书影音角落', 185, 1002);
+
+  const pngUrl = canvas.toDataURL('image/png');
+  const link = document.createElement('a');
+  link.download = `${state.config.clubName || '友邻小馆'}_${stats.month}_月报.png`;
+  link.href = pngUrl;
+  link.click();
+  toast('📸 月报海报已生成并下载，可直接发到微信群啦！');
+}
+
+function wrapCanvasText(ctx, text, x, y, maxWidth, lineHeight, maxLines) {
+  const chars = [...String(text)];
+  let line = '';
+  let lineCount = 0;
+  for (let i = 0; i < chars.length; i++) {
+    const testLine = line + chars[i];
+    if (ctx.measureText(testLine).width > maxWidth && line.length > 0) {
+      lineCount++;
+      if (lineCount >= maxLines) {
+        ctx.fillText(line.slice(0, -1) + '…', x, y);
+        return;
+      }
+      ctx.fillText(line, x, y);
+      line = chars[i];
+      y += lineHeight;
+    } else {
+      line = testLine;
+    }
+  }
+  if (line) ctx.fillText(line, x, y);
+}
+
+// === Tab 4: 我的小馆（个人资料 + 待吃安利箱 + AI 口味画像 + 表情包工坊）===
+function renderMeTab() {
+  const main = document.getElementById('mainContent');
+  if (!state.currentUser) {
+    main.innerHTML = `
+      <div class="empty-state">
+        <h3 style="margin:0 0 8px;color:var(--text-main)">欢迎来到「${esc(state.config.clubName || '友邻小馆')}」</h3>
+        <p style="margin:0 0 16px;font-size:13.5px">输入朋友圈专属邀请码即可创建你的头像与昵称，和朋友们一起记录书影音播客</p>
+        <button class="btn-primary" id="btnMeLogin">🔑 登录 / 凭邀请码加入</button>
+      </div>`;
+    document.getElementById('btnMeLogin').onclick = () => openAuthModal();
+    return;
+  }
+
+  const me = state.currentUser;
+  const myReviews = state.reviews.filter((r) => r.userId === me.id);
+  const inboxRecs = state.recommendations.filter((r) => r.toUserId === me.id);
+  const sentRecs = state.recommendations.filter((r) => r.fromUserId === me.id);
+  const taste = state.tasteProfiles[me.id] || null;
+
+  const inboxHtml = inboxRecs.length
+    ? inboxRecs
+        .map((rec) => {
+          const fromU = getUser(rec.fromUserId);
+          const media = getMedia(rec.mediaId);
+          if (!media) return '';
+          const badge =
+            rec.status === 'pending'
+              ? `<span class="attitude-badge attitude-okay">🔔 新投喂</span>`
+              : rec.status === 'reviewed'
+                ? `<span class="attitude-badge attitude-recommend">🎉 已交作业</span>`
+                : `<span class="genre-chip">已收进想看</span>`;
+          return `
+            <div style="padding:11px;border-radius:12px;background:var(--bg-page);border:1px solid var(--border-light);margin-bottom:9px">
+              <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+                <div style="font-size:13px">
+                  <strong>${esc(fromU.nickname)}</strong> 投喂给你
+                  <strong style="color:var(--accent);cursor:pointer" data-open-media="${esc(media.id)}">《${esc(media.title)}》</strong>
+                </div>
+                ${badge}
+              </div>
+              <div style="font-size:13px;color:var(--text-secondary);margin-bottom:8px">“${esc(rec.note)}”</div>
+              <div style="display:flex;gap:8px">
+                ${rec.status === 'pending' ? `<button class="btn-secondary" style="padding:5px 11px;font-size:12px" data-accept-rec="${esc(rec.id)}">📥 收下码住想看</button>` : ''}
+                <button class="btn-primary" style="padding:5px 11px;font-size:12px" data-review-rec="${esc(media.id)}">✍️ 我看完了，去打分回执</button>
+              </div>
+            </div>`;
+        })
+        .join('')
+    : `<div style="font-size:13px;color:var(--text-muted)">暂时还没有好友单独 @ 投喂你，快去动态广场给别人种草吧！</div>`;
+
+  const sentFeedbackHtml = sentRecs.length
+    ? `<div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border-light);font-size:12.5px;color:var(--text-secondary)">
+         <strong>我投喂出去的安利回音：</strong>
+         ${sentRecs
+           .slice(0, 5)
+           .map((r) => {
+             const toU = getUser(r.toUserId);
+             const m = getMedia(r.mediaId);
+             const st = r.status === 'reviewed' ? '🎉 已吃安利并打分' : r.status === 'accepted' ? '📥 已码住想看' : '⏳ 待查收';
+             return `<div style="margin-top:4px">→ 投喂给 <strong>${esc(toU.nickname)}</strong>《${esc(m?.title || '')}》：${st}</div>`;
+           })
+           .join('')}
+       </div>`
+    : '';
+
+  const tasteHtml = taste
+    ? `<div>
+         <div class="genre-chips" style="margin-bottom:8px">
+           ${(taste.tasteTags || []).map((t) => `<span class="attitude-badge attitude-recommend"># ${esc(t)}</span>`).join('')}
+         </div>
+         <p style="margin:0 0 10px;font-size:13.5px;color:var(--text-main)">${esc(taste.tasteSummary)}</p>
+         <div style="display:flex;flex-direction:column;gap:7px">
+           ${(taste.aiRecommendations || [])
+             .map(
+               (item) => `
+             <div style="padding:9px 11px;border-radius:10px;background:#fff;border:1px solid var(--border-light);display:flex;justify-content:space-between;align-items:center;gap:10px">
+               <div>
+                 <div style="font-weight:650;font-size:13.5px">《${esc(item.title)}》 <span class="cat-tag">${esc(CATEGORY_META[item.category]?.label || item.category)}</span></div>
+                 <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(item.reason)}</div>
+               </div>
+               <button class="btn-secondary" style="white-space:nowrap;padding:5px 9px;font-size:12px"
+                       data-quick-wish-title="${esc(item.title)}" data-quick-wish-cat="${esc(item.category || 'movie')}">＋想看</button>
+             </div>`
+             )
+             .join('')}
+         </div>
+       </div>`
+    : `<p style="margin:0;font-size:13px;color:var(--text-secondary)">记录几部你喜欢的电影、小说或播客后，点击右上角按钮让 AI 学习你的专属口味并推荐相似好物。</p>`;
+
+  const filteredMyRevs = myReviews.filter(
+    (r) => state.meStatusFilter === 'all' || r.watchStatus === state.meStatusFilter
+  );
+
+  main.innerHTML = `
+    <div class="card" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <div style="display:flex;align-items:center;gap:12px">
+        ${renderAvatarHtml(me, 'avatar-md')}
+        <div>
+          <div style="font-weight:700;font-size:16px">${esc(me.nickname)}</div>
+          <div style="font-size:12.5px;color:var(--text-secondary)">${esc(me.bio || '还没有写个人口味签名～')}</div>
+        </div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button id="btnEditProfile" class="btn-secondary" style="padding:6px 11px;font-size:12px">编辑资料</button>
+        <button id="btnSwitchAccount" class="btn-secondary" style="padding:6px 11px;font-size:12px">切换账号</button>
+      </div>
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h3 class="section-title">📮 待吃安利箱（朋友 @ 我）</h3>
+      ${inboxHtml}
+      ${sentFeedbackHtml}
+    </div>
+
+    <div class="digest-box" style="margin-bottom:14px">
+      <div class="section-title">
+        <span>✨ AI 个人口味画像与相似私荐</span>
+        <button id="btnRefreshTaste" class="btn-secondary" style="padding:4px 10px;font-size:12px;background:#fff">🔄 AI 分析口味</button>
+      </div>
+      ${tasteHtml}
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <div class="section-title">
+        <span>😊 圈内专属表情包工坊 (${state.customStickers.length})</span>
+        <button id="btnUploadSticker" class="btn-secondary" style="padding:4px 10px;font-size:12px">＋ 上传新梗图</button>
+      </div>
+      <p style="margin:0 0 8px;font-size:12px;color:var(--text-muted)">上传朋友间的搞笑梗图或表情包，大家都能在任何作品评价下面盖章互动：</p>
+      <div style="display:flex;flex-wrap:wrap;gap:8px">
+        ${state.customStickers.length
+          ? state.customStickers
+              .map(
+                (s) => `
+              <span class="sticker-pill" style="background:var(--bg-page)">
+                <img class="custom-stk-img" src="${esc(s.imageUrl)}" alt="${esc(s.name)}" />
+                <span>${esc(s.name)}</span>
+              </span>`
+              )
+              .join('')
+          : `<span style="font-size:12.5px;color:var(--text-muted)">暂未上传自定义图片表情包（内置 8 款趣味文字印章已默认可用）</span>`}
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 class="section-title">🗂️ 我的书影音档案 (${myReviews.length})</h3>
+      <div class="filter-bar" style="margin-bottom:10px">
+        ${[
+          ['all', `全部 (${myReviews.length})`],
+          ['done', `看完 (${myReviews.filter((r) => r.watchStatus === 'done').length})`],
+          ['doing', `在追 (${myReviews.filter((r) => r.watchStatus === 'doing').length})`],
+          ['wish', `想看 (${myReviews.filter((r) => r.watchStatus === 'wish').length})`],
+          ['dropped', `弃坑 (${myReviews.filter((r) => r.watchStatus === 'dropped').length})`]
+        ]
+          .map(
+            ([k, label]) =>
+              `<button class="pill-btn ${state.meStatusFilter === k ? 'active' : ''}" data-me-st="${k}">${label}</button>`
+          )
+          .join('')}
+      </div>
+      ${filteredMyRevs.length
+        ? filteredMyRevs
+            .map((r) => {
+              const m = getMedia(r.mediaId);
+              if (!m) return '';
+              return `
+                <div class="rank-row" data-open-media="${esc(m.id)}">
+                  <div style="flex:1;min-width:0">
+                    <div style="font-weight:650;font-size:14px">
+                      <span class="cat-tag">${esc(CATEGORY_META[m.category]?.label || '')}</span>
+                      ${esc(m.title)}
+                    </div>
+                    <div style="font-size:12px;color:var(--text-secondary);margin-top:2px">
+                      ${esc(STATUS_META[r.watchStatus]?.label || '')}
+                      ${r.rating ? ` · ${renderStars(r.rating)}` : ''}
+                      ${r.content ? ` · ${esc(r.content.slice(0, 36))}` : ''}
+                    </div>
+                  </div>
+                  <button class="btn-secondary" style="padding:4px 9px;font-size:12px" data-edit-my-rev="${esc(r.id)}">修改</button>
+                </div>`;
+            })
+            .join('')
+        : `<div style="font-size:13px;color:var(--text-muted);padding:12px 0">该分类下还没有记录</div>`}
+    </div>
+  `;
+
+  document.getElementById('btnEditProfile').onclick = () => openProfileEditModal();
+  document.getElementById('btnSwitchAccount').onclick = () => openAuthModal();
+  document.getElementById('btnUploadSticker').onclick = () => openStickerUploadModal();
+
+  document.getElementById('btnRefreshTaste').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = 'AI 学习中...';
+    try {
+      await api('/api/ai/taste', 'POST', { userId: me.id, force: true });
+      toast('✨ 已更新你的个人口味画像与推荐');
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '🔄 AI 分析口味';
+    }
+  };
+
+  main.querySelectorAll('[data-accept-rec]').forEach((btn) => {
+    btn.onclick = async () => {
+      await api('/api/recommendations/accept', 'POST', {
+        userId: me.id,
+        recommendationId: btn.getAttribute('data-accept-rec')
+      });
+      toast('已收入你的「想看」清单！');
+      await bootstrap();
+    };
+  });
+
+  main.querySelectorAll('[data-review-rec]').forEach((btn) => {
+    btn.onclick = () => {
+      const m = getMedia(btn.getAttribute('data-review-rec'));
+      const existing = state.reviews.find((r) => r.userId === me.id && r.mediaId === m?.id);
+      openPublishModal(m, existing || { watchStatus: 'done', attitude: 'recommend', rating: 5 });
+    };
+  });
+
+  main.querySelectorAll('[data-quick-wish-title]').forEach((btn) => {
+    btn.onclick = () => {
+      openPublishModal(
+        {
+          title: btn.getAttribute('data-quick-wish-title'),
+          category: btn.getAttribute('data-quick-wish-cat')
+        },
+        { watchStatus: 'wish', content: '来自 AI 口味私荐，先码住！' }
+      );
+    };
+  });
+
+  main.querySelectorAll('[data-me-st]').forEach((btn) => {
+    btn.onclick = () => {
+      state.meStatusFilter = btn.getAttribute('data-me-st');
+      renderMeTab();
+    };
+  });
+
+  main.querySelectorAll('[data-open-media]').forEach((el) => {
+    el.onclick = () => openMediaDetailModal(el.getAttribute('data-open-media'));
+  });
+
+  main.querySelectorAll('[data-edit-my-rev]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const rev = state.reviews.find((r) => r.id === btn.getAttribute('data-edit-my-rev'));
+      if (rev) openPublishModal(getMedia(rev.mediaId), rev);
+    };
+  });
+}
+
+// === 模态框管理 ===
+function openModal(html) {
+  const backdrop = document.getElementById('modalBackdrop');
+  const sheet = document.getElementById('modalSheet');
+  sheet.innerHTML = html;
+  backdrop.classList.remove('hidden');
+  sheet.querySelectorAll('[data-close-modal]').forEach((b) => {
+    b.onclick = () => closeModal();
+  });
+  return sheet;
+}
+
+function closeModal() {
+  document.getElementById('modalBackdrop').classList.add('hidden');
+  document.getElementById('modalSheet').innerHTML = '';
+}
+
+function ensureLoggedIn() {
+  if (state.currentUser) return true;
+  toast('请先登录或用邀请码创建你的友邻账号');
+  openAuthModal();
+  return false;
+}
+
+// === 模态框 1：作品详情页（同条目多人评价聚合 + @好友投喂）===
+function openMediaDetailModal(mediaId) {
+  const media = getMedia(mediaId);
+  if (!media) return;
+
+  const itemReviews = state.reviews
+    .filter((r) => r.mediaId === media.id)
+    .sort((a, b) => String(b.updatedAt || b.createdAt).localeCompare(String(a.updatedAt || a.createdAt)));
+
+  const rated = itemReviews.filter((r) => r.rating > 0);
+  const avg = rated.length
+    ? (rated.reduce((s, r) => s + r.rating, 0) / rated.length).toFixed(1)
+    : null;
+  const recCnt = itemReviews.filter((r) => r.attitude === 'recommend').length;
+  const skipCnt = itemReviews.filter((r) => r.attitude === 'skip' || r.watchStatus === 'dropped').length;
+  const wishCnt = itemReviews.filter((r) => r.watchStatus === 'wish').length;
+  const myRev = state.currentUser
+    ? itemReviews.find((r) => r.userId === state.currentUser.id)
+    : null;
+
+  const otherFriends = state.users.filter((u) => u.id !== state.currentUser?.id);
+
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>作品档案与友邻评价</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+
+    <div style="display:flex;gap:14px;margin-bottom:14px">
+      ${renderPosterHtml(media, 'lg')}
+      <div style="flex:1;min-width:0">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+          <span class="cat-tag">${esc(CATEGORY_META[media.category]?.label || '作品')}</span>
+          <h3 style="margin:0;font-size:17px">${esc(media.title)}</h3>
+        </div>
+        <div style="font-size:12.5px;color:var(--text-secondary);margin-top:5px">
+          ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · ') || '友邻收录条目')}
+        </div>
+        <div class="genre-chips" style="margin-top:7px">
+          ${(media.genres || []).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}
+        </div>
+        <div style="margin-top:10px;padding:8px 11px;border-radius:10px;background:var(--bg-page);font-size:12.5px">
+          <strong style="color:var(--star-gold);font-size:15px">${avg ? `★ ${avg}` : '暂无星级'}</strong>
+          <span style="margin-left:8px;color:var(--text-secondary)">
+            ${recCnt} 人强推 · ${wishCnt} 人想看${skipCnt ? ` · ${skipCnt} 人排雷` : ''}
+          </span>
+        </div>
+      </div>
+    </div>
+
+    ${media.summary ? `<p style="margin:0 0 14px;font-size:13.5px;color:var(--text-secondary);background:var(--bg-page);padding:10px 12px;border-radius:10px">${esc(media.summary)}</p>` : ''}
+
+    <div style="display:flex;gap:8px;margin-bottom:14px">
+      <button id="btnDetailWriteRev" class="btn-primary" style="flex:1">
+        ✍️ ${myRev ? '修改我的评价 / 状态' : '写我的评价 / 标想看'}
+      </button>
+      <button id="btnToggleMentionBox" class="btn-secondary">📮 @投喂好友</button>
+    </div>
+
+    <div id="detailMentionBox" class="card hidden" style="margin-bottom:14px;background:var(--bg-page)">
+      <div class="form-label">勾选想安利给谁（将进入对方的「待吃安利箱」）：</div>
+      <div class="seg-group" id="detailMentionFriends" style="margin-bottom:9px">
+        ${otherFriends.map((u) => `<button type="button" class="seg-item" data-dm-uid="${esc(u.id)}">@${esc(u.nickname)}</button>`).join('')}
+      </div>
+      <div style="display:flex;gap:8px">
+        <input id="detailMentionNote" class="form-input" placeholder="附一句安利理由，如：这本设定超戳你！" />
+        <button id="btnSendDetailMention" class="btn-primary" style="white-space:nowrap">发送安利</button>
+      </div>
+    </div>
+
+    <h4 style="margin:0 0 10px;font-size:14.5px">💬 圈内友邻的不同评价 (${itemReviews.length})</h4>
+    <div id="detailReviewsList" class="feed-list">
+      ${itemReviews.length
+        ? itemReviews.map((r) => renderReviewCardHtml(r, { showMediaSnippet: false })).join('')
+        : `<div class="empty-state">还没有人写下评价，快来抢沙发！</div>`}
+    </div>
+  `);
+
+  sheet.querySelector('#btnDetailWriteRev').onclick = () => {
+    if (!ensureLoggedIn()) return;
+    openPublishModal(media, myRev);
+  };
+
+  const mentionBox = sheet.querySelector('#detailMentionBox');
+  sheet.querySelector('#btnToggleMentionBox').onclick = () => {
+    if (!ensureLoggedIn()) return;
+    mentionBox.classList.toggle('hidden');
+  };
+
+  const selectedTo = new Set();
+  sheet.querySelectorAll('[data-dm-uid]').forEach((btn) => {
+    btn.onclick = () => {
+      const id = btn.getAttribute('data-dm-uid');
+      if (selectedTo.has(id)) selectedTo.delete(id);
+      else selectedTo.add(id);
+      btn.classList.toggle('active', selectedTo.has(id));
+    };
+  });
+
+  sheet.querySelector('#btnSendDetailMention').onclick = async () => {
+    if (selectedTo.size === 0) return toast('请先点击选择至少一位好友');
+    const note = sheet.querySelector('#detailMentionNote').value.trim();
+    try {
+      await api('/api/recommendations/send', 'POST', {
+        fromUserId: state.currentUser.id,
+        toUserIds: [...selectedTo],
+        mediaId: media.id,
+        note
+      });
+      toast('📮 安利已投递到好友的待吃安利箱！');
+      await bootstrap();
+      openMediaDetailModal(media.id);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  bindReviewCardEvents(sheet.querySelector('#detailReviewsList'), async () => {
+    await bootstrap();
+    openMediaDetailModal(media.id);
+  });
+}
+
+// === 模态框 2：发布 / 编辑作品与评价（含在线秒搜 + AI 文案解析自动填表）===
+function openPublishModal(prefillMedia = null, existingReview = null) {
+  if (!ensureLoggedIn()) return;
+
+  const draft = {
+    mediaId: prefillMedia?.id || '',
+    category: prefillMedia?.category || 'movie',
+    title: prefillMedia?.title || '',
+    coverUrl: prefillMedia?.coverUrl || '',
+    genres: Array.isArray(prefillMedia?.genres) ? prefillMedia.genres.join('，') : (prefillMedia?.genres || ''),
+    regionLanguage: prefillMedia?.regionLanguage || '',
+    releaseYear: prefillMedia?.releaseYear || '',
+    creator: prefillMedia?.creator || '',
+    summary: prefillMedia?.summary || '',
+    externalSource: prefillMedia?.externalSource || 'manual',
+    externalId: prefillMedia?.externalId || '',
+
+    watchStatus: existingReview?.watchStatus || 'done',
+    attitude: existingReview?.attitude || 'recommend',
+    rating: existingReview?.rating || 5,
+    content: existingReview?.content || '',
+    imageUrls: Array.isArray(existingReview?.imageUrls) ? [...existingReview.imageUrls] : [],
+    isSpoiler: Boolean(existingReview?.isSpoiler),
+    mentionIds: new Set()
+  };
+
+  const otherFriends = state.users.filter((u) => u.id !== state.currentUser.id);
+
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>${existingReview?.id ? '修改我的评价' : '＋ 记录书影音 / 小说 / 播客'}</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+
+    ${!prefillMedia?.id ? `
+    <div style="background:var(--bg-accent-soft);border:1px solid #C6DFD0;border-radius:14px;padding:12px;margin-bottom:14px">
+      <div style="font-size:12.5px;font-weight:700;color:var(--accent);margin-bottom:7px">
+        ⚡ 懒人自动填资料（搜片名播客，或让 AI 读网文文案自动填表）
+      </div>
+      <div style="display:flex;gap:6px">
+        <input id="quickSearchInput" class="form-input" placeholder="输入电影、剧集、播客、书名秒搜海报..." value="${esc(draft.title)}" />
+        <button type="button" id="btnQuickSearch" class="btn-primary" style="white-space:nowrap">🔍 搜资料</button>
+      </div>
+      <div id="searchCandidatesBox" class="search-candidates hidden"></div>
+
+      <details style="margin-top:9px">
+        <summary style="font-size:12.5px;color:var(--accent);cursor:pointer;font-weight:600">
+          ✨ 搜不到的晋江/起点/番茄网文或冷门节目？点此粘贴文案让 AI 自动提取
+        </summary>
+        <div style="margin-top:8px">
+          <textarea id="aiRawTextInput" class="form-textarea" rows="3"
+                    placeholder="随便粘贴一段小说简介、小红书安利文案，或者直接写“《某某》无限流悬疑网文”..."></textarea>
+          <button type="button" id="btnAiExtract" class="btn-secondary" style="margin-top:6px;width:100%;background:#fff">
+            🤖 调用 AI 自动识别题材、国家与简介
+          </button>
+        </div>
+      </details>
+    </div>` : ''}
+
+    <div class="form-group">
+      <label class="form-label">作品种类</label>
+      <div class="seg-group" id="pubCatGroup">
+        ${['movie', 'tv', 'variety', 'novel', 'book', 'podcast']
+          .map(
+            (c) =>
+              `<button type="button" class="seg-item ${draft.category === c ? 'active' : ''}" data-pub-cat="${c}">
+                 ${CATEGORY_META[c].icon} ${CATEGORY_META[c].label}
+               </button>`
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label class="form-label">作品名称 *</label>
+      <input id="pubTitle" class="form-input" placeholder="如：漫长的季节 / 十日终焉 / 随机波动" value="${esc(draft.title)}" />
+      <div id="mergeNotice" class="co-review-hint hidden"></div>
+    </div>
+
+    <details ${prefillMedia?.id ? '' : 'open'} style="margin-bottom:13px;background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
+      <summary style="font-size:13px;font-weight:650;cursor:pointer;color:var(--text-secondary)">
+        📋 题材、国家/语言与封面海报（可自动补全，不传图也会自动生成杂志风封面）
+      </summary>
+      <div style="margin-top:10px">
+        <div class="form-row-2">
+          <div class="form-group">
+            <label class="form-label">题材标签（逗号分隔）</label>
+            <input id="pubGenres" class="form-input" placeholder="如：悬疑，无限流，群像" value="${esc(draft.genres)}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">国家 / 语言</label>
+            <input id="pubRegion" class="form-input" placeholder="如：中国大陆 · 国语" value="${esc(draft.regionLanguage)}" />
+          </div>
+        </div>
+        <div class="form-row-2">
+          <div class="form-group">
+            <label class="form-label">作者 / 导演 / 主播</label>
+            <input id="pubCreator" class="form-input" placeholder="选填" value="${esc(draft.creator)}" />
+          </div>
+          <div class="form-group">
+            <label class="form-label">年份</label>
+            <input id="pubYear" type="number" class="form-input" placeholder="如 2025" value="${esc(draft.releaseYear)}" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">封面海报（自动抓取链接，或从手机/电脑上传一张）</label>
+          <div style="display:flex;gap:8px;align-items:center">
+            <input id="pubCoverUrl" class="form-input" placeholder="https://... 留空则自动生成极简排版封面" value="${esc(draft.coverUrl)}" />
+            <label class="btn-secondary" style="white-space:nowrap;cursor:pointer">
+              🖼️ 传封面
+              <input id="pubCoverFile" type="file" accept="image/*" class="hidden" />
+            </label>
+          </div>
+        </div>
+        <div class="form-group" style="margin-bottom:0">
+          <label class="form-label">一句话作品简介</label>
+          <textarea id="pubSummary" class="form-textarea" rows="2" placeholder="选填">${esc(draft.summary)}</textarea>
+        </div>
+      </div>
+    </details>
+
+    <div class="form-group">
+      <label class="form-label">我的进度状态</label>
+      <div class="seg-group" id="pubStatusGroup">
+        ${Object.entries(STATUS_META)
+          .map(
+            ([k, v]) =>
+              `<button type="button" class="seg-item ${draft.watchStatus === k ? 'active' : ''}" data-pub-st="${k}">${v.label}</button>`
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div id="ratingSection" class="${draft.watchStatus === 'wish' ? 'hidden' : ''}">
+      <div class="form-row-2">
+        <div class="form-group">
+          <label class="form-label">直观态度</label>
+          <div class="seg-group" id="pubAttGroup">
+            ${Object.entries(ATTITUDE_META)
+              .map(
+                ([k, v]) =>
+                  `<button type="button" class="seg-item ${draft.attitude === k ? 'active' : ''}" data-pub-att="${k}">${v.label}</button>`
+              )
+              .join('')}
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">星级打分</label>
+          <div id="pubStarsPicker" style="font-size:24px;color:var(--star-gold);cursor:pointer;user-select:none;padding-top:2px"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+        <label class="form-label" style="margin:0">我的评语 / 吐槽</label>
+        <label style="font-size:12.5px;color:#9A6316;cursor:pointer;display:flex;align-items:center;gap:4px">
+          <input type="checkbox" id="pubSpoiler" ${draft.isSpoiler ? 'checked' : ''} />
+          ⚠️ 含剧透（默认毛玻璃遮罩）
+        </label>
+      </div>
+      <textarea id="pubContent" class="form-textarea" rows="3" placeholder="和朋友们聊聊哪里最戳你，或者哪里值得排雷...">${esc(draft.content)}</textarea>
+    </div>
+
+    <div class="form-group">
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+        <label class="form-label" style="margin:0">附带剧照 / 书摘截图（自动压缩，最多 4 张）</label>
+        <label class="btn-secondary" style="padding:4px 10px;font-size:12px;cursor:pointer">
+          📷 添加图片
+          <input id="pubReviewImagesFile" type="file" accept="image/*" multiple class="hidden" />
+        </label>
+      </div>
+      <div id="pubImagesPreview" class="review-images"></div>
+    </div>
+
+    ${otherFriends.length > 0 ? `
+    <div class="form-group" style="background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
+      <label class="form-label">📮 顺手 @好友 投喂安利（可选，会推进 TA 的待吃安利箱）</label>
+      <div class="seg-group" id="pubMentionGroup">
+        ${otherFriends.map((u) => `<button type="button" class="seg-item" data-pub-mention="${esc(u.id)}">@${esc(u.nickname)}</button>`).join('')}
+      </div>
+      <input id="pubMentionNote" class="form-input hidden" style="margin-top:8px" placeholder="写句专属投喂悄悄话（留空则默认附带你的短评）" />
+    </div>` : ''}
+
+    <div style="display:flex;gap:10px;margin-top:16px">
+      ${existingReview?.id ? `<button type="button" id="btnDeleteMyRev" class="btn-danger-outline">删除记录</button>` : ''}
+      <button type="button" id="btnSubmitPublish" class="btn-primary" style="flex:1;padding:11px">✅ 发布到小馆</button>
+    </div>
+  `);
+
+  // 星级渲染与点击
+  const starsBox = sheet.querySelector('#pubStarsPicker');
+  const paintStars = () => {
+    starsBox.innerHTML = [1, 2, 3, 4, 5]
+      .map((n) => `<span data-star="${n}" style="margin-right:3px">${n <= (draft.rating || 0) ? '★' : '☆'}</span>`)
+      .join('');
+    starsBox.querySelectorAll('[data-star]').forEach((sp) => {
+      sp.onclick = () => {
+        draft.rating = Number(sp.getAttribute('data-star'));
+        paintStars();
+      };
+    });
+  };
+  paintStars();
+
+  // 同作品归并检测提醒
+  const checkDuplicateHint = () => {
+    const notice = sheet.querySelector('#mergeNotice');
+    const t = sheet.querySelector('#pubTitle').value.trim().toLowerCase();
+    const match = state.mediaItems.find(
+      (m) => m.id === draft.mediaId || (m.category === draft.category && m.title.trim().toLowerCase() === t)
+    );
+    if (match) {
+      const cnt = state.reviews.filter((r) => r.mediaId === match.id).length;
+      notice.textContent = `💡 圈内已有 ${cnt} 位好友记录过《${match.title}》，发布后将自动合并至同一条目页！`;
+      notice.classList.remove('hidden');
+    } else {
+      notice.classList.add('hidden');
+    }
+  };
+  sheet.querySelector('#pubTitle').oninput = checkDuplicateHint;
+  checkDuplicateHint();
+
+  // 类别切换
+  const syncCategoryUI = () => {
+    sheet.querySelectorAll('[data-pub-cat]').forEach((b) => {
+      b.classList.toggle('active', b.getAttribute('data-pub-cat') === draft.category);
+    });
+    checkDuplicateHint();
+  };
+  sheet.querySelectorAll('[data-pub-cat]').forEach((btn) => {
+    btn.onclick = () => {
+      draft.category = btn.getAttribute('data-pub-cat');
+      syncCategoryUI();
+    };
+  });
+
+  // 状态与态度切换
+  sheet.querySelectorAll('[data-pub-st]').forEach((btn) => {
+    btn.onclick = () => {
+      draft.watchStatus = btn.getAttribute('data-pub-st');
+      sheet.querySelectorAll('[data-pub-st]').forEach((b) =>
+        b.classList.toggle('active', b.getAttribute('data-pub-st') === draft.watchStatus)
+      );
+      sheet.querySelector('#ratingSection').classList.toggle('hidden', draft.watchStatus === 'wish');
+      if (draft.watchStatus === 'dropped') {
+        draft.attitude = 'skip';
+        draft.rating = 2;
+        sheet.querySelectorAll('[data-pub-att]').forEach((b) =>
+          b.classList.toggle('active', b.getAttribute('data-pub-att') === 'skip')
+        );
+        paintStars();
+      }
+    };
+  });
+
+  sheet.querySelectorAll('[data-pub-att]').forEach((btn) => {
+    btn.onclick = () => {
+      draft.attitude = btn.getAttribute('data-pub-att');
+      sheet.querySelectorAll('[data-pub-att]').forEach((b) =>
+        b.classList.toggle('active', b.getAttribute('data-pub-att') === draft.attitude)
+      );
+    };
+  });
+
+  // 在线秒搜资料库
+  const btnSearch = sheet.querySelector('#btnQuickSearch');
+  const searchInput = sheet.querySelector('#quickSearchInput');
+  const candBox = sheet.querySelector('#searchCandidatesBox');
+  if (btnSearch && searchInput) {
+    const runSearch = async () => {
+      const q = searchInput.value.trim() || sheet.querySelector('#pubTitle').value.trim();
+      if (!q) return toast('请先输入想搜的作品名称');
+      btnSearch.disabled = true;
+      btnSearch.textContent = '搜索中...';
+      try {
+        const res = await api(`/api/media/search?q=${encodeURIComponent(q)}&category=all`);
+        const list = res.results || [];
+        candBox.classList.remove('hidden');
+        if (list.length === 0) {
+          candBox.innerHTML = `<div style="padding:10px;font-size:12.5px;color:var(--text-secondary)">公开影视/图书/播客库未直接命中（如果是网文小说，展开下方「AI 自动提取」即可一键补全！）</div>`;
+        } else {
+          candBox.innerHTML = list
+            .map(
+              (item, i) => `
+              <div class="cand-item" data-cand-idx="${i}">
+                ${renderPosterHtml(item)}
+                <div style="flex:1;min-width:0">
+                  <div style="font-weight:650;font-size:13.5px;display:flex;align-items:center;gap:5px">
+                    <span class="cat-tag">${esc(CATEGORY_META[item.category]?.label || item.category)}</span>
+                    <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.title)}</span>
+                    ${item.inClub ? `<span class="attitude-badge attitude-recommend" style="font-size:10.5px">圈内已有</span>` : ''}
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px">
+                    ${esc([item.releaseYear, item.regionLanguage, item.creator].filter(Boolean).join(' · '))}
+                  </div>
+                </div>
+              </div>`
+            )
+            .join('');
+          candBox.querySelectorAll('[data-cand-idx]').forEach((el) => {
+            el.onclick = () => {
+              const picked = list[Number(el.getAttribute('data-cand-idx'))];
+              draft.mediaId = picked.inClub ? picked.id : '';
+              draft.category = picked.category || draft.category;
+              draft.externalSource = picked.externalSource || 'manual';
+              draft.externalId = picked.externalId || '';
+              sheet.querySelector('#pubTitle').value = picked.title || '';
+              sheet.querySelector('#pubGenres').value = (picked.genres || []).join('，');
+              sheet.querySelector('#pubRegion').value = picked.regionLanguage || '';
+              sheet.querySelector('#pubCreator').value = picked.creator || '';
+              sheet.querySelector('#pubYear').value = picked.releaseYear || '';
+              sheet.querySelector('#pubCoverUrl').value = picked.coverUrl || '';
+              sheet.querySelector('#pubSummary').value = picked.summary || '';
+              syncCategoryUI();
+              candBox.classList.add('hidden');
+              toast('⚡ 已自动填满海报与作品信息！');
+            };
+          });
+        }
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btnSearch.disabled = false;
+        btnSearch.textContent = '🔍 搜资料';
+      }
+    };
+    btnSearch.onclick = runSearch;
+    searchInput.onkeydown = (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runSearch();
+      }
+    };
+  }
+
+  // AI 智能解析网文文案
+  const btnAiExtract = sheet.querySelector('#btnAiExtract');
+  if (btnAiExtract) {
+    btnAiExtract.onclick = async () => {
+      const raw = sheet.querySelector('#aiRawTextInput').value.trim() || sheet.querySelector('#pubTitle').value.trim();
+      if (!raw) return toast('请先粘贴一段文案或输入作品名');
+      btnAiExtract.disabled = true;
+      btnAiExtract.textContent = '🤖 AI 正在提取元数据...';
+      try {
+        const res = await api('/api/ai/parse', 'POST', { text: raw, category: draft.category });
+        const p = res.parsed;
+        draft.category = p.category || draft.category;
+        draft.externalSource = 'ai_parsed';
+        sheet.querySelector('#pubTitle').value = p.title || '';
+        sheet.querySelector('#pubGenres').value = (p.genres || []).join('，');
+        sheet.querySelector('#pubRegion').value = p.regionLanguage || '';
+        sheet.querySelector('#pubCreator').value = p.creator || '';
+        sheet.querySelector('#pubYear').value = p.releaseYear || '';
+        sheet.querySelector('#pubSummary').value = p.summary || '';
+        syncCategoryUI();
+        toast(p.aiMode === 'live_api' ? '✨ AI 已自动补全全部标签与简介！' : '✨ 已用智能规则提取（配置 AI Key 后支持更准的联网知识补全）');
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        btnAiExtract.disabled = false;
+        btnAiExtract.textContent = '🤖 调用 AI 自动识别题材、国家与简介';
+      }
+    };
+  }
+
+  // 上传自定义封面
+  sheet.querySelector('#pubCoverFile').onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 540, 0.82);
+      sheet.querySelector('#pubCoverUrl').value = compressed;
+      toast('封面已压缩就绪');
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  // 上传评价配图（最多 4 张）
+  const paintReviewImages = () => {
+    const box = sheet.querySelector('#pubImagesPreview');
+    box.innerHTML = draft.imageUrls
+      .map(
+        (u, idx) => `
+        <div style="position:relative">
+          <img src="${esc(u)}" alt="img" />
+          <button type="button" data-rm-img="${idx}"
+                  style="position:absolute;top:3px;right:3px;width:20px;height:20px;border-radius:50%;border:none;background:rgba(0,0,0,0.65);color:#fff;font-size:11px;cursor:pointer">✕</button>
+        </div>`
+      )
+      .join('');
+    box.querySelectorAll('[data-rm-img]').forEach((b) => {
+      b.onclick = () => {
+        draft.imageUrls.splice(Number(b.getAttribute('data-rm-img')), 1);
+        paintReviewImages();
+      };
+    });
+  };
+  paintReviewImages();
+
+  sheet.querySelector('#pubReviewImagesFile').onchange = async (e) => {
+    const files = [...(e.target.files || [])];
+    for (const f of files) {
+      if (draft.imageUrls.length >= 4) {
+        toast('每条评价最多附带 4 张配图哦');
+        break;
+      }
+      const dataUrl = await compressImageFile(f, 920, 0.78);
+      draft.imageUrls.push(dataUrl);
+    }
+    paintReviewImages();
+  };
+
+  // @好友投喂勾选
+  const mentionNoteInput = sheet.querySelector('#pubMentionNote');
+  sheet.querySelectorAll('[data-pub-mention]').forEach((btn) => {
+    btn.onclick = () => {
+      const uid = btn.getAttribute('data-pub-mention');
+      if (draft.mentionIds.has(uid)) draft.mentionIds.delete(uid);
+      else draft.mentionIds.add(uid);
+      btn.classList.toggle('active', draft.mentionIds.has(uid));
+      if (mentionNoteInput) {
+        mentionNoteInput.classList.toggle('hidden', draft.mentionIds.size === 0);
+      }
+    };
+  });
+
+  // 删除已有记录
+  const delBtn = sheet.querySelector('#btnDeleteMyRev');
+  if (delBtn && existingReview?.id) {
+    delBtn.onclick = async () => {
+      if (!confirm('确定要删除你的这条评价记录吗？')) return;
+      await api('/api/reviews/delete', 'POST', {
+        userId: state.currentUser.id,
+        reviewId: existingReview.id
+      });
+      closeModal();
+      toast('已删除记录');
+      await bootstrap();
+    };
+  }
+
+  // 提交发布
+  sheet.querySelector('#btnSubmitPublish').onclick = async (e) => {
+    const btn = e.currentTarget;
+    const title = sheet.querySelector('#pubTitle').value.trim();
+    if (!title) return toast('请填写作品名称');
+
+    btn.disabled = true;
+    btn.textContent = '发布中...';
+    try {
+      const res = await api('/api/reviews/upsert', 'POST', {
+        userId: state.currentUser.id,
+        media: {
+          id: draft.mediaId,
+          category: draft.category,
+          title,
+          coverUrl: sheet.querySelector('#pubCoverUrl').value.trim(),
+          genres: sheet.querySelector('#pubGenres').value,
+          regionLanguage: sheet.querySelector('#pubRegion').value.trim(),
+          releaseYear: sheet.querySelector('#pubYear').value.trim(),
+          creator: sheet.querySelector('#pubCreator').value.trim(),
+          summary: sheet.querySelector('#pubSummary').value.trim(),
+          externalSource: draft.externalSource,
+          externalId: draft.externalId
+        },
+        review: {
+          watchStatus: draft.watchStatus,
+          attitude: draft.watchStatus === 'wish' ? null : draft.attitude,
+          rating: draft.watchStatus === 'wish' ? null : draft.rating,
+          content: sheet.querySelector('#pubContent').value.trim(),
+          imageUrls: draft.imageUrls,
+          isSpoiler: sheet.querySelector('#pubSpoiler').checked
+        },
+        mentionUserIds: [...draft.mentionIds],
+        mentionNote: mentionNoteInput ? mentionNoteInput.value.trim() : ''
+      });
+      closeModal();
+      toast(res.mergedExisting ? '✅ 已发布并自动归并到同作品条目下！' : '✅ 新作品与评价已发布！');
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '✅ 发布到小馆';
+    }
+  };
+}
+
+// === 模态框 3：登录 / 凭圈子邀请码注册 ===
+function openAuthModal() {
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>🔑 友邻账号登录 / 加入小馆</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+
+    <div class="seg-group" style="margin-bottom:14px">
+      <button type="button" class="seg-item active" id="tabBtnRegister">✨ 凭邀请码加入新账号</button>
+      <button type="button" class="seg-item" id="tabBtnLogin">👋 已有账号登录</button>
+    </div>
+
+    <div id="boxRegister">
+      <div class="form-group">
+        <label class="form-label">朋友圈专属邀请码 *</label>
+        <input id="regInvite" class="form-input" placeholder="向馆主索取（当前默认体验码: FRIENDS）" value="${state.config.isDemoSeeded ? 'FRIENDS' : ''}" />
+      </div>
+      <div class="form-row-2">
+        <div class="form-group">
+          <label class="form-label">你的昵称 *</label>
+          <input id="regNickname" class="form-input" placeholder="大家熟悉的名字" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">设置简单登录口令 (4位+) *</label>
+          <input id="regPin" type="password" class="form-input" placeholder="如 1234，下次换手机登录用" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">一句话口味签名（选填）</label>
+        <input id="regBio" class="form-input" placeholder="如：悬疑剧十级学者 / 播客重度听众" />
+      </div>
+      <button id="btnDoRegister" class="btn-primary" style="width:100%;padding:11px">加入我们的小馆</button>
+    </div>
+
+    <div id="boxLogin" class="hidden">
+      <div class="form-group">
+        <label class="form-label">昵称</label>
+        <input id="loginNickname" class="form-input" placeholder="输入你在小馆的昵称" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">登录口令</label>
+        <input id="loginPin" type="password" class="form-input" placeholder="输入你的口令（演示账号口令均为 1234）" />
+      </div>
+      <button id="btnDoLogin" class="btn-primary" style="width:100%;padding:11px">登录</button>
+    </div>
+  `);
+
+  const tabReg = sheet.querySelector('#tabBtnRegister');
+  const tabLog = sheet.querySelector('#tabBtnLogin');
+  const boxReg = sheet.querySelector('#boxRegister');
+  const boxLog = sheet.querySelector('#boxLogin');
+
+  tabReg.onclick = () => {
+    tabReg.classList.add('active');
+    tabLog.classList.remove('active');
+    boxReg.classList.remove('hidden');
+    boxLog.classList.add('hidden');
+  };
+  tabLog.onclick = () => {
+    tabLog.classList.add('active');
+    tabReg.classList.remove('active');
+    boxLog.classList.remove('hidden');
+    boxReg.classList.add('hidden');
+  };
+
+  sheet.querySelector('#btnDoRegister').onclick = async () => {
+    try {
+      const res = await api('/api/auth/register', 'POST', {
+        inviteCode: sheet.querySelector('#regInvite').value,
+        nickname: sheet.querySelector('#regNickname').value,
+        pin: sheet.querySelector('#regPin').value,
+        bio: sheet.querySelector('#regBio').value
+      });
+      state.currentUser = res.user;
+      localStorage.setItem('fmd_user_id', res.user.id);
+      closeModal();
+      toast(`🎉 欢迎加入，${res.user.nickname}！`);
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  sheet.querySelector('#btnDoLogin').onclick = async () => {
+    try {
+      const res = await api('/api/auth/login', 'POST', {
+        nickname: sheet.querySelector('#loginNickname').value,
+        pin: sheet.querySelector('#loginPin').value
+      });
+      state.currentUser = res.user;
+      localStorage.setItem('fmd_user_id', res.user.id);
+      closeModal();
+      toast(`欢迎回来，${res.user.nickname}！`);
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+// === 模态框 4：个人头像、配色与签名编辑 ===
+function openProfileEditModal() {
+  const me = state.currentUser;
+  if (!me) return;
+  let avatarUrl = me.avatarUrl || '';
+  let avatarColor = me.avatarColor || '#2A6B4C';
+  const colors = ['#2E6F4E', '#C26D53', '#4A6B82', '#8C6239', '#6C5B7B', '#3D7A74', '#B85D6F'];
+
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>编辑我的个人名片</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:14px;margin-bottom:14px">
+      <div id="profAvatarPreview">${renderAvatarHtml(me, 'avatar-md')}</div>
+      <label class="btn-secondary" style="cursor:pointer">
+        📷 上传自定义头像图片
+        <input id="profAvatarFile" type="file" accept="image/*" class="hidden" />
+      </label>
+      <button type="button" id="btnClearAvatarImg" class="btn-secondary">用纯色文字头像</button>
+    </div>
+    <div class="form-group">
+      <label class="form-label">头像主题色</label>
+      <div style="display:flex;gap:8px">
+        ${colors
+          .map(
+            (c) => `<button type="button" data-pick-color="${c}"
+                     style="width:28px;height:28px;border-radius:50%;background:${c};border:2px solid ${avatarColor === c ? '#111' : 'transparent'};cursor:pointer"></button>`
+          )
+          .join('')}
+      </div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">昵称</label>
+      <input id="profNickname" class="form-input" value="${esc(me.nickname)}" />
+    </div>
+    <div class="form-group">
+      <label class="form-label">口味签名</label>
+      <input id="profBio" class="form-input" value="${esc(me.bio || '')}" placeholder="如：无限流与悬疑剧爱好者" />
+    </div>
+    <button id="btnSaveProfile" class="btn-primary" style="width:100%;padding:10px">保存个人资料</button>
+  `);
+
+  const repaintPreview = () => {
+    const nn = sheet.querySelector('#profNickname').value || me.nickname;
+    sheet.querySelector('#profAvatarPreview').innerHTML = renderAvatarHtml(
+      { nickname: nn, avatarUrl, avatarColor },
+      'avatar-md'
+    );
+  };
+
+  sheet.querySelector('#profAvatarFile').onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    avatarUrl = await compressImageFile(f, 220, 0.85);
+    repaintPreview();
+  };
+  sheet.querySelector('#btnClearAvatarImg').onclick = () => {
+    avatarUrl = '';
+    repaintPreview();
+  };
+  sheet.querySelectorAll('[data-pick-color]').forEach((b) => {
+    b.onclick = () => {
+      avatarColor = b.getAttribute('data-pick-color');
+      repaintPreview();
+    };
+  });
+
+  sheet.querySelector('#btnSaveProfile').onclick = async () => {
+    try {
+      const res = await api('/api/profile/update', 'POST', {
+        userId: me.id,
+        nickname: sheet.querySelector('#profNickname').value,
+        bio: sheet.querySelector('#profBio').value,
+        avatarColor,
+        avatarUrl
+      });
+      state.currentUser = res.user;
+      closeModal();
+      toast('个人名片已更新');
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+// === 模态框 5：上传圈内自定义梗图表情包 ===
+function openStickerUploadModal() {
+  if (!ensureLoggedIn()) return;
+  let stickerDataUrl = '';
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>😊 上传圈内专属表情包</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+    <div class="form-group">
+      <label class="form-label">选择表情图片（自动裁切压缩为小尺寸贴纸）</label>
+      <input id="stkFileInput" type="file" accept="image/*" class="form-input" />
+      <div id="stkPreview" style="margin-top:8px"></div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">表情包名字（2～8 字，如：笑死 / 催眠神作）</label>
+      <input id="stkNameInput" class="form-input" maxlength="12" placeholder="给这张梗图起个短名字" />
+    </div>
+    <button id="btnSaveSticker" class="btn-primary" style="width:100%;padding:10px">保存表情包供全圈使用</button>
+  `);
+
+  sheet.querySelector('#stkFileInput').onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    stickerDataUrl = await compressImageFile(f, 180, 0.85);
+    sheet.querySelector('#stkPreview').innerHTML =
+      `<img src="${esc(stickerDataUrl)}" style="width:64px;height:64px;object-fit:contain;border-radius:8px;border:1px solid var(--border-light)" />`;
+  };
+
+  sheet.querySelector('#btnSaveSticker').onclick = async () => {
+    const name = sheet.querySelector('#stkNameInput').value.trim();
+    if (!stickerDataUrl || !name) return toast('请选择图片并填写表情名称');
+    try {
+      await api('/api/stickers/create', 'POST', {
+        userId: state.currentUser.id,
+        name,
+        imageUrl: stickerDataUrl
+      });
+      closeModal();
+      toast('🎉 新表情包已加入圈内贴纸库！');
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+// === 模态框 6：圈子管理、AI API 接入与一键清空演示数据 ===
+function openSettingsModal() {
+  const cfg = state.config || {};
+  const presetBtns = AI_PROVIDER_PRESETS.map(
+    (p, idx) => `<button type="button" class="pill-btn" style="font-size:12px;padding:4px 10px" data-ai-preset="${idx}">${esc(p.name)}</button>`
+  ).join('');
+
+  const storageText =
+    state.storageMode === 'supabase'
+      ? '☁️ 已连接 Supabase 云端数据库（多端实时永久同步）'
+      : '💻 当前使用本地文件存储 data/db.json（本地永久保存，线上部署可接入 Supabase）';
+
+  const sheet = openModal(`
+    <div class="modal-head">
+      <h2>⚙️ 圈子管理与 AI API 接入</h2>
+      <button class="close-btn" data-close-modal>✕</button>
+    </div>
+
+    <div style="font-size:12px;padding:8px 11px;border-radius:10px;background:var(--bg-accent-soft);color:var(--accent);margin-bottom:13px">
+      存储状态：${esc(storageText)}
+    </div>
+
+    <div class="form-row-2">
+      <div class="form-group">
+        <label class="form-label">小馆名称</label>
+        <input id="cfgClubName" class="form-input" value="${esc(cfg.clubName || '友邻小馆')}" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">朋友注册邀请码</label>
+        <input id="cfgInviteCode" class="form-input" placeholder="如 FRIENDS2027" value="FRIENDS" />
+      </div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">顶部副标题</label>
+      <input id="cfgSubtitle" class="form-input" value="${esc(cfg.clubSubtitle || '')}" />
+    </div>
+
+    <div style="padding:12px;border-radius:14px;background:var(--bg-page);border:1px solid var(--border-light);margin-bottom:13px">
+      <div style="font-weight:700;font-size:13.5px;margin-bottom:6px">
+        🤖 接入你的 AI API 额度 ${cfg.hasAiKey ? '<span class="attitude-badge attitude-recommend">已配置 Key</span>' : '<span class="attitude-badge attitude-okay">当前使用本地规则兜底</span>'}
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px">
+        点击下方常用服务商可自动填好接口地址（你的 Key 仅保存在服务端，绝不会暴露在前端网页里）：
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px">${presetBtns}</div>
+
+      <div class="form-row-2">
+        <div class="form-group">
+          <label class="form-label">API Base URL</label>
+          <input id="cfgAiBaseUrl" class="form-input" value="${esc(cfg.aiBaseUrl || 'https://api.deepseek.com/v1')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">模型名称 (Model)</label>
+          <input id="cfgAiModel" class="form-input" value="${esc(cfg.aiModel || 'deepseek-chat')}" />
+        </div>
+      </div>
+      <div class="form-group" style="margin-bottom:8px">
+        <label class="form-label">API Key（留空或保持 **** 则不覆盖原 Key）</label>
+        <div style="display:flex;gap:8px">
+          <input id="cfgAiKey" type="password" class="form-input" placeholder="${esc(cfg.maskedAiKey || 'sk-...')}" />
+          <button type="button" id="btnTestAiKey" class="btn-secondary" style="white-space:nowrap">🔌 测试连接</button>
+        </div>
+      </div>
+    </div>
+
+    <details style="margin-bottom:14px;background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
+      <summary style="font-size:13px;font-weight:650;cursor:pointer">🌐 进阶可选：TMDB 影视海报 Key 与 Supabase 云数据库</summary>
+      <div style="margin-top:10px">
+        <div class="form-group">
+          <label class="form-label">TMDB API Key（可选，填入后搜国产剧/综艺/韩剧自带官方高清中文海报）</label>
+          <input id="cfgTmdbKey" type="password" class="form-input" placeholder="${esc(cfg.maskedTmdbKey || '不填也可用免费 iTunes/GoogleBooks + AI 补全')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">Supabase Project URL（部署上线发给微信朋友时填写）</label>
+          <input id="cfgSbUrl" class="form-input" placeholder="https://xxxx.supabase.co" value="${esc(cfg.supabaseUrl || '')}" />
+        </div>
+        <div class="form-group" style="margin-bottom:0">
+          <label class="form-label">Supabase Service Role Key</label>
+          <input id="cfgSbKey" type="password" class="form-input" placeholder="${cfg.hasSupabase ? '已连接（留空保持不变）' : 'eyJhbGci...'}" />
+        </div>
+      </div>
+    </details>
+
+    <button id="btnSaveSettings" class="btn-primary" style="width:100%;padding:11px;margin-bottom:12px">💾 保存全部设置</button>
+
+    <div style="display:flex;justify-content:space-between;align-items:center;padding-top:10px;border-top:1px dashed var(--border-light)">
+      <span style="font-size:12px;color:var(--text-muted)">体验完示例数据后，可一键清空正式拉朋友入驻：</span>
+      ${cfg.isDemoSeeded
+        ? `<button type="button" id="btnClearDemo" class="btn-danger-outline">🧹 清空演示数据</button>`
+        : `<button type="button" id="btnRestoreDemo" class="btn-secondary">恢复演示示例</button>`}
+    </div>
+  `);
+
+  sheet.querySelectorAll('[data-ai-preset]').forEach((btn) => {
+    btn.onclick = () => {
+      const p = AI_PROVIDER_PRESETS[Number(btn.getAttribute('data-ai-preset'))];
+      sheet.querySelector('#cfgAiBaseUrl').value = p.baseUrl;
+      sheet.querySelector('#cfgAiModel').value = p.model;
+      toast(`已填入 ${p.name} 接口地址与推荐模型，粘贴 API Key 即可`);
+    };
+  });
+
+  sheet.querySelector('#btnTestAiKey').onclick = async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.textContent = '连接中...';
+    try {
+      const r = await api('/api/admin/test-ai', 'POST', {
+        aiBaseUrl: sheet.querySelector('#cfgAiBaseUrl').value.trim(),
+        aiModel: sheet.querySelector('#cfgAiModel').value.trim(),
+        aiApiKey: sheet.querySelector('#cfgAiKey').value.trim()
+      });
+      toast(`✅ 连接成功！模型回复：${r.reply}`);
+    } catch (err) {
+      toast(`❌ ${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔌 测试连接';
+    }
+  };
+
+  sheet.querySelector('#btnSaveSettings').onclick = async () => {
+    try {
+      const r = await api('/api/admin/settings', 'POST', {
+        userId: state.currentUser?.id || '',
+        clubName: sheet.querySelector('#cfgClubName').value,
+        clubSubtitle: sheet.querySelector('#cfgSubtitle').value,
+        inviteCode: sheet.querySelector('#cfgInviteCode').value,
+        aiBaseUrl: sheet.querySelector('#cfgAiBaseUrl').value,
+        aiModel: sheet.querySelector('#cfgAiModel').value,
+        aiApiKey: sheet.querySelector('#cfgAiKey').value,
+        tmdbApiKey: sheet.querySelector('#cfgTmdbKey').value,
+        supabaseUrl: sheet.querySelector('#cfgSbUrl').value,
+        supabaseServiceKey: sheet.querySelector('#cfgSbKey').value
+      });
+      closeModal();
+      toast(`✅ ${r.message}`);
+      await bootstrap();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  const clearBtn = sheet.querySelector('#btnClearDemo');
+  if (clearBtn) {
+    clearBtn.onclick = async () => {
+      const adminNickname = prompt('清空全部示例数据后，请设置你自己的馆主昵称：', '我');
+      if (!adminNickname) return;
+      const adminPin = prompt('请设置你的馆主登录口令（至少4位）：', '1234') || '1234';
+      const r = await api('/api/admin/reset-demo', 'POST', {
+        userId: state.currentUser?.id || '',
+        adminNickname,
+        adminPin
+      });
+      state.currentUser = r.adminUser;
+      localStorage.setItem('fmd_user_id', r.adminUser.id);
+      closeModal();
+      toast(r.message);
+      await bootstrap();
+    };
+  }
+
+  const restoreBtn = sheet.querySelector('#btnRestoreDemo');
+  if (restoreBtn) {
+    restoreBtn.onclick = async () => {
+      await api('/api/admin/reset-demo', 'POST', {
+        userId: state.currentUser?.id || '',
+        mode: 'restore_seed'
+      });
+      localStorage.removeItem('fmd_user_id');
+      closeModal();
+      toast('已恢复初始演示示例数据');
+      await bootstrap();
+    };
+  }
+}
+
+// === 全局事件绑定 ===
+document.querySelectorAll('.nav-tab').forEach((btn) => {
+  btn.onclick = () => {
+    state.activeTab = btn.getAttribute('data-tab');
+    renderActiveTab();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+});
+
+document.getElementById('brandHomeBtn').onclick = () => {
+  state.activeTab = 'feed';
+  renderActiveTab();
+};
+
+document.getElementById('fabPublish').onclick = () => openPublishModal();
+document.getElementById('btnOpenSettings').onclick = () => openSettingsModal();
+document.getElementById('btnUserHeader').onclick = () => {
+  if (state.currentUser) {
+    state.activeTab = 'me';
+    renderActiveTab();
+  } else {
+    openAuthModal();
+  }
+};
+
+document.getElementById('modalBackdrop').onclick = (e) => {
+  if (e.target.id === 'modalBackdrop') closeModal();
+};
+
+document.getElementById('lightbox').onclick = () => {
+  document.getElementById('lightbox').classList.add('hidden');
+};
+
+bootstrap();

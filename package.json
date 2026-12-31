@@ -1,0 +1,13 @@
+{
+  "name": "friends-mini-douban",
+  "version": "1.0.0",
+  "description": "朋友间的小型豆瓣 — 极简熟人圈书影音播客分享与 AI 口味推荐 PWA",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

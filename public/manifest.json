@@ -1,0 +1,17 @@
+{
+  "name": "友邻小馆 · 朋友间的小豆瓣",
+  "short_name": "友邻小馆",
+  "description": "我们几个人的书影音播客分享、表情包互动与 AI 口味私荐角落",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F9F8F4",
+  "theme_color": "#2A6B4C",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
