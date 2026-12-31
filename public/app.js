@@ -156,10 +156,37 @@ function formatDate(iso) {
   return `${d.getFullYear()}-${mm}-${dd}`;
 }
 
-function renderStars(rating) {
-  if (!rating) return '';
-  const full = Math.round(Number(rating));
-  return '★'.repeat(full) + '☆'.repeat(Math.max(0, 5 - full));
+const PLATFORM_PRESETS_BY_CAT = {
+  movie: ['电影院', '腾讯视频', '爱奇艺', '优酷', 'B站', 'Netflix (网飞)', 'Disney+', 'Apple TV+', '网盘/自找资源'],
+  tv: ['腾讯视频', '爱奇艺', '优酷', '芒果TV', 'B站', 'Netflix (网飞)', 'Disney+', 'Apple TV+', '网盘/自找资源'],
+  variety: ['腾讯视频', '爱奇艺', '芒果TV', '优酷', 'B站', 'YouTube', '网盘/自找资源'],
+  novel: ['晋江文学城', '起点读书', '番茄小说', '微信读书', '豆瓣阅读', '长佩文学', '网盘/电子书资源'],
+  book: ['微信读书', '豆瓣阅读', '实体书', '得到', 'Kindle', '网盘/电子书资源'],
+  podcast: ['小宇宙', 'Apple Podcasts', '网易云音乐', 'Spotify', '喜马拉雅', 'B站'],
+  other: ['B站', '腾讯视频', '微信读书', '小宇宙', '网盘/自找资源']
+};
+
+const HALF_STAR_OPTIONS = [5, 4.5, 4, 3.5, 3, 2.5, 2, 1.5, 1, 0.5];
+
+function renderStars(rating, { onDark = false, showNum = true } = {}) {
+  const raw = Number(rating);
+  if (!Number.isFinite(raw) || raw <= 0) return '';
+  const val = Math.min(5, Math.max(0.5, Math.round(raw * 2) / 2));
+  const stars = [];
+  for (let i = 1; i <= 5; i++) {
+    if (val >= i) stars.push('<span class="star-char full">★</span>');
+    else if (val >= i - 0.5) stars.push('<span class="star-char half">★</span>');
+    else stars.push('<span class="star-char empty">★</span>');
+  }
+  const numText = Number.isInteger(val) ? `${val}.0` : val.toFixed(1);
+  const numHtml = showNum ? `<span class="star-score-num">${numText}</span>` : '';
+  return `<span class="${onDark ? 'stars-on-dark' : ''}">${stars.join('')}${numHtml}</span>`;
+}
+
+function renderPlatformChipsHtml(media, limit = 6) {
+  const list = Array.isArray(media?.watchPlatforms) ? media.watchPlatforms.filter(Boolean).slice(0, limit) : [];
+  if (!list.length) return '';
+  return list.map((p) => `<span class="platform-chip">📺 ${esc(p)}</span>`).join('');
 }
 
 function getUser(userId) {
@@ -242,6 +269,41 @@ async function compressImageFile(file, maxWidth = 920, quality = 0.8) {
     };
     reader.readAsDataURL(file);
   });
+}
+
+function dataUrlToBlob(dataUrl) {
+  const parts = dataUrl.split(',');
+  const mimeMatch = parts[0].match(/:(.*?);/);
+  const mime = mimeMatch ? mimeMatch[1] : 'image/webp';
+  const bstr = atob(parts[1]);
+  const u8 = new Uint8Array(bstr.length);
+  for (let i = 0; i < bstr.length; i++) u8[i] = bstr.charCodeAt(i);
+  return { blob: new Blob([u8], { type: mime }), mime };
+}
+
+// 先压缩成几十 KB 的 WebP，再直传至 Supabase Storage 独立图片桶，数据库仅存几十字节 URL，彻底防爆库
+async function uploadImageAndGetUrl(file, maxWidth = 920, quality = 0.78) {
+  const dataUrl = await compressImageFile(file, maxWidth, quality);
+  try {
+    const { blob, mime } = dataUrlToBlob(dataUrl);
+    const ext = mime.includes('png') ? 'png' : mime.includes('jpeg') || mime.includes('jpg') ? 'jpg' : 'webp';
+    const qs = new URLSearchParams({
+      userId: state.currentUser?.id || '',
+      ext
+    });
+    const resp = await fetch(`/api/images/upload?${qs.toString()}`, {
+      method: 'POST',
+      headers: { 'Content-Type': mime },
+      body: blob
+    });
+    const res = await resp.json().catch(() => ({}));
+    if (resp.ok && res.ok && res.url) {
+      return res.url;
+    }
+  } catch {
+    // 离线或纯内存演示模式回退压缩 DataURL
+  }
+  return dataUrl;
 }
 
 // === 初始化与状态刷新 ===
@@ -391,6 +453,7 @@ function renderFeedTab() {
       media.creator,
       media.regionLanguage,
       ...(media.genres || []),
+      ...(media.watchPlatforms || []),
       u.nickname,
       rev.content,
       ...fuTexts
@@ -427,7 +490,7 @@ function renderFeedTab() {
     <div class="filter-bar">${catButtons}</div>
     <div class="search-row">
       <input id="feedSearchInput" class="search-input" type="search"
-             placeholder="搜作品、题材、朋友昵称或评语..." value="${esc(state.feedSearch)}" />
+             placeholder="搜作品、平台(如B站/腾讯/晋江)、题材或朋友..." value="${esc(state.feedSearch)}" />
       <button id="btnToggleFeedLayout" class="layout-toggle-btn" title="切换双列卡片或单列大图">
         ${state.feedLayout === 'waterfall' ? '☰ 列表' : '⊞ 双列'}
       </button>
@@ -519,6 +582,11 @@ function renderWaterfallCardHtml(rev) {
     ? `<span class="tiny-av-img" style="background:${esc(user.avatarColor || '#2A6B4C')}"><img src="${esc(user.avatarUrl)}" alt="av" /></span>`
     : `<span class="tiny-av-img" style="background:${esc(user.avatarColor || '#2A6B4C')}">${esc((user.nickname || '友').slice(0, 1))}</span>`;
 
+  const wfPlatformsHtml =
+    Array.isArray(media.watchPlatforms) && media.watchPlatforms.length > 0
+      ? `<div class="wf-platforms">${media.watchPlatforms.slice(0, 2).map((p) => `<span class="wf-platform-tag">📺 ${esc(p)}</span>`).join('')}</div>`
+      : '';
+
   return `
     <article class="wf-card" data-open-note="${esc(rev.id)}">
       <div class="wf-cover-wrap">
@@ -527,11 +595,12 @@ function renderWaterfallCardHtml(rev) {
         ${followUps.length > 0 ? `<span class="wf-badge-tr">🔥 追评+${followUps.length}</span>` : ''}
         <div class="wf-cover-shade">
           <span>${attInfo ? attInfo.label : esc(statusInfo.label)}</span>
-          <span style="color:#FCD34D">${rev.rating ? '★'.repeat(Math.round(rev.rating)) : ''}</span>
+          <span>${rev.rating ? renderStars(rev.rating, { onDark: true }) : ''}</span>
         </div>
       </div>
       <div class="wf-body">
         <div class="wf-work-title">${esc(media.title)}</div>
+        ${wfPlatformsHtml}
         <div class="wf-excerpt">${esc(excerpt)}</div>
         <div class="wf-footer">
           <div class="wf-author">
@@ -664,7 +733,10 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
          ${comments
            .map((c) => {
              const cu = getUser(c.userId);
-             return `<div class="comment-item"><span class="comment-author">${esc(cu.nickname)}：</span>${esc(c.commentText)}</div>`;
+             const cImgs = Array.isArray(c.imageUrls) && c.imageUrls.length > 0
+               ? `<div class="comment-imgs">${c.imageUrls.map((u) => `<img src="${esc(u)}" alt="评论配图" data-zoom-img="${esc(u)}" />`).join('')}</div>`
+               : '';
+             return `<div class="comment-item"><span class="comment-author">${esc(cu.nickname)}：</span>${esc(c.commentText || '')}${cImgs}</div>`;
            })
            .join('')}
        </div>`
@@ -703,6 +775,7 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
             ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · ') || '点击查看条目详情')}
           </div>
           <div class="genre-chips">
+            ${renderPlatformChipsHtml(media, 3)}
             ${(media.genres || []).slice(0, 4).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}
           </div>
           <div class="co-review-hint">
@@ -762,8 +835,13 @@ function renderStickerPickerHtml(reviewId) {
         ${presets}
         ${customs}
       </div>
+      <div id="replyImgsPreview_${esc(reviewId)}" class="composer-img-preview-bar hidden"></div>
       <div class="inline-reply-row">
-        <input type="text" placeholder="在这条评价下顺手吐槽或附议一句..." id="replyInput_${esc(reviewId)}" />
+        <label class="btn-secondary" style="padding:5px 9px;font-size:13px;background:#fff;cursor:pointer" title="附截图">
+          🖼️
+          <input type="file" accept="image/*" multiple class="hidden" data-reply-img-file="${esc(reviewId)}" />
+        </label>
+        <input type="text" placeholder="顺手吐槽一句，或点左图晒截图..." id="replyInput_${esc(reviewId)}" />
         <button class="btn-primary" style="padding:6px 12px;font-size:12.5px" data-send-reply="${esc(reviewId)}">发送</button>
       </div>
     </div>
@@ -826,19 +904,51 @@ function bindReviewCardEvents(container, onAfterMutation = null) {
     };
   });
 
+  const pendingReplyImgs = new Map();
+  container.querySelectorAll('[data-reply-img-file]').forEach((fileInput) => {
+    fileInput.onchange = async (e) => {
+      if (!ensureLoggedIn()) return;
+      const reviewId = fileInput.getAttribute('data-reply-img-file');
+      const arr = pendingReplyImgs.get(reviewId) || [];
+      const previewEl = container.querySelector(`#replyImgsPreview_${reviewId}`);
+      const renderThumbs = () => {
+        if (!previewEl) return;
+        previewEl.classList.toggle('hidden', arr.length === 0);
+        previewEl.innerHTML = arr
+          .map((u, idx) => `<div class="composer-img-thumb"><img src="${esc(u)}" alt="预览" /><button type="button" data-rm-rimg="${idx}">✕</button></div>`)
+          .join('');
+        previewEl.querySelectorAll('[data-rm-rimg]').forEach((b) => {
+          b.onclick = () => {
+            arr.splice(Number(b.getAttribute('data-rm-rimg')), 1);
+            renderThumbs();
+          };
+        });
+      };
+      toast('正在压缩上传截图...');
+      for (const f of [...(e.target.files || [])]) {
+        if (arr.length >= 3) break;
+        arr.push(await uploadImageAndGetUrl(f, 920, 0.78));
+      }
+      pendingReplyImgs.set(reviewId, arr);
+      renderThumbs();
+    };
+  });
+
   container.querySelectorAll('[data-send-reply]').forEach((btn) => {
     btn.onclick = async () => {
       if (!ensureLoggedIn()) return;
       const reviewId = btn.getAttribute('data-send-reply');
       const input = container.querySelector(`#replyInput_${reviewId}`);
-      const text = input?.value.trim();
-      if (!text) return toast('先写句回复吧');
+      const text = input?.value.trim() || '';
+      const imageUrls = pendingReplyImgs.get(reviewId) || [];
+      if (!text && imageUrls.length === 0) return toast('先写句回复或附张截图吧');
       try {
         await api('/api/reactions/toggle', 'POST', {
           userId: state.currentUser.id,
           reviewId,
           reactionType: 'comment',
-          commentText: text
+          commentText: text,
+          imageUrls
         });
         state.openPickerReviewId = null;
         await refresh();
@@ -1686,6 +1796,7 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
         <div class="media-meta-line">
           ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · '))}
         </div>
+        ${(media.watchPlatforms?.length || media.genres?.length) ? `<div class="genre-chips">${renderPlatformChipsHtml(media, 4)}${(media.genres || []).slice(0, 3).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}</div>` : ''}
         <div class="co-review-hint">
           👥 查看该作品全部 ${coReviewsCount} 人评价${resCount ? ` & 📦 ${resCount} 份资源` : ' & 传资源'} →
         </div>
@@ -1736,9 +1847,9 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
           </select>
         </div>
         <div>
-          <label class="form-label">当前星级（可随感受改分）</label>
+          <label class="form-label">当前星级（支持 0.5 半星微调）</label>
           <select id="fuNewRating" class="form-select">
-            ${[5, 4, 3, 2, 1].map((n) => `<option value="${n}" ${(rev.rating || 5) === n ? 'selected' : ''}>${'★'.repeat(n)} (${n}星)</option>`).join('')}
+            ${HALF_STAR_OPTIONS.map((n) => `<option value="${n}" ${Number(rev.rating || 5) === n ? 'selected' : ''}>★ ${n.toFixed(1)} 分</option>`).join('')}
           </select>
         </div>
       </div>
@@ -1777,6 +1888,9 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
             .map((c) => {
               const cu = getUser(c.userId);
               const canDelC = state.currentUser && (state.currentUser.id === c.userId || state.currentUser.isAdmin);
+              const cImgs = Array.isArray(c.imageUrls) && c.imageUrls.length > 0
+                ? `<div class="comment-imgs">${c.imageUrls.map((u) => `<img src="${esc(u)}" alt="评论截图" data-zoom-img="${esc(u)}" />`).join('')}</div>`
+                : '';
               return `
                 <div class="xhs-comment-row">
                   ${renderAvatarHtml(cu, 'mini-avatar')}
@@ -1788,18 +1902,26 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
                         ${canDelC ? `<button type="button" style="border:none;background:none;color:var(--text-muted);font-size:12px;cursor:pointer;padding:0" data-del-comment="${esc(c.id)}">删除</button>` : ''}
                       </div>
                     </div>
-                    <div style="font-size:13.5px;color:var(--text-main);margin-top:2px;word-break:break-word">${esc(c.commentText)}</div>
+                    ${c.commentText ? `<div style="font-size:13.5px;color:var(--text-main);margin-top:2px;word-break:break-word">${esc(c.commentText)}</div>` : ''}
+                    ${cImgs}
                   </div>
                 </div>`;
             })
             .join('')
-        : `<div style="font-size:12.5px;color:var(--text-muted);padding:10px 0">还没有评论，快来底下坐沙发和 ${esc(author.nickname)} 聊聊！</div>`}
+        : `<div style="font-size:12.5px;color:var(--text-muted);padding:10px 0">还没有评论，快来底下坐沙发和 ${esc(author.nickname)} 聊聊（支持晒截图哦）！</div>`}
     </div>
 
-    <!-- 吸底评论发送框 -->
-    <div class="xhs-sticky-composer">
-      <input id="noteCommentInput" class="form-input" style="border-radius:99px" placeholder="说点什么，在底下一起讨论..." />
-      <button type="button" id="btnNoteSendComment" class="btn-primary" style="border-radius:99px;white-space:nowrap">发送</button>
+    <!-- 吸底带图评论发送框 -->
+    <div class="xhs-sticky-composer-wrap">
+      <div id="noteCommentImgsPreview" class="composer-img-preview-bar hidden"></div>
+      <div class="xhs-sticky-composer">
+        <label class="btn-secondary" style="border-radius:99px;padding:7px 11px;background:var(--bg-page);cursor:pointer;flex-shrink:0" title="附截图感慨（自动压缩直传云存储，不占数据库）">
+          🖼️ 附图
+          <input id="noteCommentImgFile" type="file" accept="image/*" multiple class="hidden" />
+        </label>
+        <input id="noteCommentInput" class="form-input" style="border-radius:99px" placeholder="说点什么，或点左图晒截图讨论..." />
+        <button type="button" id="btnNoteSendComment" class="btn-primary" style="border-radius:99px;white-space:nowrap">发送</button>
+      </div>
     </div>
   `);
 
@@ -1865,9 +1987,10 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
     };
 
     sheet.querySelector('#fuImgFile').onchange = async (e) => {
+      toast('正在压缩并上传图片...');
       for (const f of [...(e.target.files || [])]) {
         if (fuImages.length >= 4) break;
-        fuImages.push(await compressImageFile(f, 920, 0.78));
+        fuImages.push(await uploadImageAndGetUrl(f, 920, 0.78));
       }
       paintFuImgs();
     };
@@ -1950,19 +2073,58 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
     };
   });
 
+  const noteCommentImages = [];
+  const noteImgPreview = sheet.querySelector('#noteCommentImgsPreview');
+  const paintNoteCommentImgs = () => {
+    noteImgPreview.classList.toggle('hidden', noteCommentImages.length === 0);
+    noteImgPreview.innerHTML = noteCommentImages
+      .map((u, idx) => `<div class="composer-img-thumb"><img src="${esc(u)}" alt="评论图" /><button type="button" data-rm-cimg="${idx}">✕</button></div>`)
+      .join('');
+    noteImgPreview.querySelectorAll('[data-rm-cimg]').forEach((b) => {
+      b.onclick = () => {
+        noteCommentImages.splice(Number(b.getAttribute('data-rm-cimg')), 1);
+        paintNoteCommentImgs();
+      };
+    });
+  };
+
+  sheet.querySelector('#noteCommentImgFile').onchange = async (e) => {
+    if (!ensureLoggedIn()) return;
+    const files = [...(e.target.files || [])];
+    if (!files.length) return;
+    toast('正在压缩并上传截图...');
+    for (const f of files) {
+      if (noteCommentImages.length >= 3) {
+        toast('每条评论最多附 3 张截图哦');
+        break;
+      }
+      noteCommentImages.push(await uploadImageAndGetUrl(f, 920, 0.78));
+    }
+    paintNoteCommentImgs();
+    e.target.value = '';
+  };
+
   const submitNoteComment = async () => {
     if (!ensureLoggedIn()) return;
     const text = cInput.value.trim();
-    if (!text) return toast('先写句评论吧');
-    await api('/api/reactions/toggle', 'POST', {
-      userId: state.currentUser.id,
-      reviewId: rev.id,
-      reactionType: 'comment',
-      commentText: text
-    });
-    toast('💬 评论已发出');
-    await bootstrap();
-    openReviewNoteModal(rev.id);
+    if (!text && noteCommentImages.length === 0) return toast('先写句评论或附张截图吧');
+    const sendBtn = sheet.querySelector('#btnNoteSendComment');
+    sendBtn.disabled = true;
+    try {
+      await api('/api/reactions/toggle', 'POST', {
+        userId: state.currentUser.id,
+        reviewId: rev.id,
+        reactionType: 'comment',
+        commentText: text,
+        imageUrls: noteCommentImages
+      });
+      toast('💬 评论已发出');
+      await bootstrap();
+      openReviewNoteModal(rev.id);
+    } catch (err) {
+      toast(err.message);
+      sendBtn.disabled = false;
+    }
   };
   sheet.querySelector('#btnNoteSendComment').onclick = submitNoteComment;
   cInput.onkeydown = (e) => {
@@ -2035,8 +2197,10 @@ function openMediaDetailModal(mediaId) {
         <div style="font-size:12.5px;color:var(--text-secondary);margin-top:5px">
           ${esc([media.releaseYear, media.regionLanguage, media.creator].filter(Boolean).join(' · ') || '友邻收录条目')}
         </div>
-        <div class="genre-chips" style="margin-top:7px">
+        <div class="genre-chips" style="margin-top:7px;align-items:center">
+          ${renderPlatformChipsHtml(media, 6)}
           ${(media.genres || []).map((g) => `<span class="genre-chip">${esc(g)}</span>`).join('')}
+          <button type="button" id="btnQuickEditPlatforms" class="add-reaction-btn" style="padding:1px 8px;font-size:11px">📺 ${media.watchPlatforms?.length ? '改平台' : '+ 标注在哪看'}</button>
         </div>
         <div style="margin-top:10px;padding:8px 11px;border-radius:10px;background:var(--bg-page);font-size:12.5px">
           <strong style="color:var(--star-gold);font-size:15px">${avg ? `★ ${avg}` : '暂无星级'}</strong>
@@ -2044,6 +2208,15 @@ function openMediaDetailModal(mediaId) {
             ${recCnt} 人强推 · ${wishCnt} 人想看${skipCnt ? ` · ${skipCnt} 人排雷` : ''}
           </span>
         </div>
+      </div>
+    </div>
+
+    <div id="detailPlatformEditor" class="card hidden" style="margin-bottom:12px;background:var(--bg-page);padding:11px 12px">
+      <div class="form-label">📺 这部作品在哪能看 / 读？（可多选，省得朋友再去查）</div>
+      <div id="detailPlatformChips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>
+      <div style="display:flex;gap:7px">
+        <input id="detailCustomPlatform" class="form-input" style="padding:6px 10px;font-size:12.5px" placeholder="补充其他平台（如：夸克网盘 / 某字幕组）" />
+        <button type="button" id="btnSaveDetailPlatforms" class="btn-primary" style="white-space:nowrap;padding:6px 13px;font-size:12.5px">保存平台</button>
       </div>
     </div>
 
@@ -2327,6 +2500,42 @@ function openMediaDetailModal(mediaId) {
     }
   };
 
+  const platEditBox = sheet.querySelector('#detailPlatformEditor');
+  const platSelected = new Set(Array.isArray(media.watchPlatforms) ? media.watchPlatforms : []);
+  const paintDetailPlats = () => {
+    const presets = PLATFORM_PRESETS_BY_CAT[media.category] || PLATFORM_PRESETS_BY_CAT.other;
+    const union = [...new Set([...presets, ...platSelected])];
+    const box = sheet.querySelector('#detailPlatformChips');
+    box.innerHTML = union
+      .map((p) => `<button type="button" class="platform-pick-chip ${platSelected.has(p) ? 'active' : ''}" data-dp-plat="${esc(p)}">${esc(p)}</button>`)
+      .join('');
+    box.querySelectorAll('[data-dp-plat]').forEach((b) => {
+      b.onclick = () => {
+        const p = b.getAttribute('data-dp-plat');
+        if (platSelected.has(p)) platSelected.delete(p);
+        else platSelected.add(p);
+        paintDetailPlats();
+      };
+    });
+  };
+  sheet.querySelector('#btnQuickEditPlatforms').onclick = () => {
+    if (!ensureLoggedIn()) return;
+    platEditBox.classList.toggle('hidden');
+    paintDetailPlats();
+  };
+  sheet.querySelector('#btnSaveDetailPlatforms').onclick = async () => {
+    const extra = sheet.querySelector('#detailCustomPlatform').value.trim();
+    if (extra) extra.split(/[,，、/]+/).map((s) => s.trim()).filter(Boolean).forEach((s) => platSelected.add(s));
+    await api('/api/media/update-platforms', 'POST', {
+      userId: state.currentUser.id,
+      mediaId: media.id,
+      watchPlatforms: [...platSelected]
+    });
+    toast('📺 观看/阅读平台已更新！');
+    await bootstrap();
+    openMediaDetailModal(media.id);
+  };
+
   bindReviewCardEvents(sheet.querySelector('#detailReviewsList'), async () => {
     await bootstrap();
     openMediaDetailModal(media.id);
@@ -2343,6 +2552,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     title: prefillMedia?.title || '',
     coverUrl: prefillMedia?.coverUrl || '',
     genres: Array.isArray(prefillMedia?.genres) ? prefillMedia.genres.join('，') : (prefillMedia?.genres || ''),
+    watchPlatforms: new Set(Array.isArray(prefillMedia?.watchPlatforms) ? prefillMedia.watchPlatforms : []),
     regionLanguage: prefillMedia?.regionLanguage || '',
     releaseYear: prefillMedia?.releaseYear || '',
     creator: prefillMedia?.creator || '',
@@ -2352,7 +2562,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
 
     watchStatus: existingReview?.watchStatus || 'done',
     attitude: existingReview?.attitude || 'recommend',
-    rating: existingReview?.rating || 5,
+    rating: Number(existingReview?.rating) || 5,
     content: existingReview?.content || '',
     imageUrls: Array.isArray(existingReview?.imageUrls) ? [...existingReview.imageUrls] : [],
     isSpoiler: Boolean(existingReview?.isSpoiler),
@@ -2370,23 +2580,23 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     ${!prefillMedia?.id ? `
     <div style="background:var(--bg-accent-soft);border:1px solid #C6DFD0;border-radius:14px;padding:12px;margin-bottom:14px">
       <div style="font-size:12.5px;font-weight:700;color:var(--accent);margin-bottom:7px">
-        ⚡ 懒人自动填资料（搜片名播客，或让 AI 读网文文案自动填表）
+        ⚡ 懒人自动扒资料（直连豆瓣读书/豆瓣电影 + 播客库，支持网文与豆瓣链接）
       </div>
       <div style="display:flex;gap:6px">
-        <input id="quickSearchInput" class="form-input" placeholder="输入电影、剧集、播客、书名秒搜海报..." value="${esc(draft.title)}" />
-        <button type="button" id="btnQuickSearch" class="btn-primary" style="white-space:nowrap">🔍 搜资料</button>
+        <input id="quickSearchInput" class="form-input" placeholder="输入网文/书名/剧名/播客，或直接贴豆瓣链接秒扒封面..." value="${esc(draft.title)}" />
+        <button type="button" id="btnQuickSearch" class="btn-primary" style="white-space:nowrap">🔍 搜豆瓣/资料</button>
       </div>
       <div id="searchCandidatesBox" class="search-candidates hidden"></div>
 
       <details style="margin-top:9px">
         <summary style="font-size:12.5px;color:var(--accent);cursor:pointer;font-weight:600">
-          ✨ 搜不到的晋江/起点/番茄网文或冷门节目？点此粘贴文案让 AI 自动提取
+          ✨ 晋江/起点/番茄冷门网文？粘贴书名、豆瓣网址或简介文案让 AI 联合豆瓣自动扒取
         </summary>
         <div style="margin-top:8px">
           <textarea id="aiRawTextInput" class="form-textarea" rows="3"
-                    placeholder="随便粘贴一段小说简介、小红书安利文案，或者直接写“《某某》无限流悬疑网文”..."></textarea>
+                    placeholder="可粘贴豆瓣读书链接、小说文案，或直接写“《某某》无限流悬疑网文 在晋江看的”..."></textarea>
           <button type="button" id="btnAiExtract" class="btn-secondary" style="margin-top:6px;width:100%;background:#fff">
-            🤖 调用 AI 自动识别题材、国家与简介
+            🤖 去豆瓣 + AI 自动扒取封面、简介、平台与标签
           </button>
         </div>
       </details>
@@ -2410,6 +2620,12 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
       <label class="form-label">作品名称 *</label>
       <input id="pubTitle" class="form-input" placeholder="如：漫长的季节 / 十日终焉 / 随机波动" value="${esc(draft.title)}" />
       <div id="mergeNotice" class="co-review-hint hidden"></div>
+    </div>
+
+    <div class="form-group" style="background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
+      <label class="form-label">📺 观看 / 阅读平台（可多选，标上省得朋友们再去到处查）</label>
+      <div id="pubPlatformChips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px"></div>
+      <input id="pubCustomPlatform" class="form-input" style="padding:6px 10px;font-size:12.5px" placeholder="其他渠道补充（选填，逗号分隔，如：夸克网盘，韩剧TV）" />
     </div>
 
     <details ${prefillMedia?.id ? '' : 'open'} style="margin-bottom:13px;background:var(--bg-page);padding:10px 12px;border-radius:12px;border:1px solid var(--border-light)">
@@ -2480,8 +2696,8 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
           </div>
         </div>
         <div class="form-group">
-          <label class="form-label">星级打分</label>
-          <div id="pubStarsPicker" style="font-size:24px;color:var(--star-gold);cursor:pointer;user-select:none;padding-top:2px"></div>
+          <label class="form-label">星级打分（点星星左半或连点可得 4.5 等半星）</label>
+          <div id="pubStarsPicker" class="half-star-picker-wrap" style="padding-top:2px"></div>
         </div>
       </div>
     </div>
@@ -2543,20 +2759,71 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     </div>
   `);
 
-  // 星级渲染与点击
+  // 0.5 半星高灵敏打分器（支持点星星左/右半边、连点切换半星、以及 ±0.5 微调按钮）
   const starsBox = sheet.querySelector('#pubStarsPicker');
   const paintStars = () => {
-    starsBox.innerHTML = [1, 2, 3, 4, 5]
-      .map((n) => `<span data-star="${n}" style="margin-right:3px">${n <= (draft.rating || 0) ? '★' : '☆'}</span>`)
+    const val = Math.min(5, Math.max(0.5, Math.round(Number(draft.rating || 5) * 2) / 2));
+    draft.rating = val;
+    const starSpans = [1, 2, 3, 4, 5]
+      .map((n) => {
+        const cls = val >= n ? 'full' : val >= n - 0.5 ? 'half' : 'empty';
+        return `<span class="star-hit" data-star="${n}"><span class="star-char ${cls}">★</span></span>`;
+      })
       .join('');
+    starsBox.innerHTML = `
+      <div class="half-star-row">${starSpans}</div>
+      <span style="font-weight:750;font-size:14.5px;color:var(--star-gold);min-width:44px">${val.toFixed(1)} 分</span>
+      <button type="button" class="half-step-btn" id="btnStarMinus">-0.5</button>
+      <button type="button" class="half-step-btn" id="btnStarPlus">+0.5</button>
+    `;
     starsBox.querySelectorAll('[data-star]').forEach((sp) => {
-      sp.onclick = () => {
-        draft.rating = Number(sp.getAttribute('data-star'));
+      sp.onclick = (ev) => {
+        const n = Number(sp.getAttribute('data-star'));
+        const rect = sp.getBoundingClientRect();
+        const clickedLeftHalf = rect.width > 0 && (ev.clientX - rect.left) < rect.width * 0.48;
+        if (clickedLeftHalf) {
+          draft.rating = n - 0.5;
+        } else if (draft.rating === n) {
+          draft.rating = Math.max(0.5, n - 0.5);
+        } else {
+          draft.rating = n;
+        }
         paintStars();
       };
     });
+    starsBox.querySelector('#btnStarMinus').onclick = () => {
+      draft.rating = Math.max(0.5, Math.round((draft.rating - 0.5) * 2) / 2);
+      paintStars();
+    };
+    starsBox.querySelector('#btnStarPlus').onclick = () => {
+      draft.rating = Math.min(5, Math.round((draft.rating + 0.5) * 2) / 2);
+      paintStars();
+    };
   };
   paintStars();
+
+  // 流媒体 / 观看阅读平台快捷多选渲染
+  const paintPlatformPicks = () => {
+    const presets = PLATFORM_PRESETS_BY_CAT[draft.category] || PLATFORM_PRESETS_BY_CAT.other;
+    const allOptions = [...new Set([...presets, ...draft.watchPlatforms])];
+    const box = sheet.querySelector('#pubPlatformChips');
+    if (!box) return;
+    box.innerHTML = allOptions
+      .map(
+        (p) =>
+          `<button type="button" class="platform-pick-chip ${draft.watchPlatforms.has(p) ? 'active' : ''}" data-pick-plat="${esc(p)}">${esc(p)}</button>`
+      )
+      .join('');
+    box.querySelectorAll('[data-pick-plat]').forEach((b) => {
+      b.onclick = () => {
+        const p = b.getAttribute('data-pick-plat');
+        if (draft.watchPlatforms.has(p)) draft.watchPlatforms.delete(p);
+        else draft.watchPlatforms.add(p);
+        paintPlatformPicks();
+      };
+    });
+  };
+  paintPlatformPicks();
 
   // 同作品归并检测提醒
   const checkDuplicateHint = () => {
@@ -2581,6 +2848,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     sheet.querySelectorAll('[data-pub-cat]').forEach((b) => {
       b.classList.toggle('active', b.getAttribute('data-pub-cat') === draft.category);
     });
+    paintPlatformPicks();
     checkDuplicateHint();
   };
   sheet.querySelectorAll('[data-pub-cat]').forEach((btn) => {
@@ -2618,22 +2886,22 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     };
   });
 
-  // 在线秒搜资料库
+  // 在线秒搜豆瓣读书 / 豆瓣电影 / NeoDB / TMDB / 播客库
   const btnSearch = sheet.querySelector('#btnQuickSearch');
   const searchInput = sheet.querySelector('#quickSearchInput');
   const candBox = sheet.querySelector('#searchCandidatesBox');
   if (btnSearch && searchInput) {
     const runSearch = async () => {
       const q = searchInput.value.trim() || sheet.querySelector('#pubTitle').value.trim();
-      if (!q) return toast('请先输入想搜的作品名称');
+      if (!q) return toast('请先输入想搜的书名/网文/剧名或豆瓣链接');
       btnSearch.disabled = true;
-      btnSearch.textContent = '搜索中...';
+      btnSearch.textContent = '扒取中...';
       try {
         const res = await api(`/api/media/search?q=${encodeURIComponent(q)}&category=all`);
         const list = res.results || [];
         candBox.classList.remove('hidden');
         if (list.length === 0) {
-          candBox.innerHTML = `<div style="padding:10px;font-size:12.5px;color:var(--text-secondary)">公开影视/图书/播客库未直接命中（如果是网文小说，展开下方「AI 自动提取」即可一键补全！）</div>`;
+          candBox.innerHTML = `<div style="padding:10px;font-size:12.5px;color:var(--text-secondary)">未直接命中现成条目（展开下方「去豆瓣 + AI 自动扒取」，粘贴豆瓣链接或文案即可一键补全！）</div>`;
         } else {
           candBox.innerHTML = list
             .map(
@@ -2641,8 +2909,9 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
               <div class="cand-item" data-cand-idx="${i}">
                 ${renderPosterHtml(item)}
                 <div style="flex:1;min-width:0">
-                  <div style="font-weight:650;font-size:13.5px;display:flex;align-items:center;gap:5px">
+                  <div style="font-weight:650;font-size:13.5px;display:flex;align-items:center;gap:5px;flex-wrap:wrap">
                     <span class="cat-tag">${esc(CATEGORY_META[item.category]?.label || item.category)}</span>
+                    ${item.sourceBadge ? `<span class="source-badge">${esc(item.sourceBadge)}</span>` : ''}
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(item.title)}</span>
                     ${item.inClub ? `<span class="attitude-badge attitude-recommend" style="font-size:10.5px">圈内已有</span>` : ''}
                   </div>
@@ -2654,12 +2923,15 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
             )
             .join('');
           candBox.querySelectorAll('[data-cand-idx]').forEach((el) => {
-            el.onclick = () => {
+            el.onclick = async () => {
               const picked = list[Number(el.getAttribute('data-cand-idx'))];
               draft.mediaId = picked.inClub ? picked.id : '';
               draft.category = picked.category || draft.category;
               draft.externalSource = picked.externalSource || 'manual';
               draft.externalId = picked.externalId || '';
+              if (Array.isArray(picked.watchPlatforms)) {
+                picked.watchPlatforms.forEach((p) => draft.watchPlatforms.add(p));
+              }
               sheet.querySelector('#pubTitle').value = picked.title || '';
               sheet.querySelector('#pubGenres').value = (picked.genres || []).join('，');
               sheet.querySelector('#pubRegion').value = picked.regionLanguage || '';
@@ -2669,7 +2941,27 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
               sheet.querySelector('#pubSummary').value = picked.summary || '';
               syncCategoryUI();
               candBox.classList.add('hidden');
-              toast('⚡ 已自动填满海报与作品信息！');
+              toast('⚡ 已自动填满封面与作品资料！');
+
+              // 若点选的是豆瓣读书/电影联想条目且尚无简介，后台顺手扒取该豆瓣详情页补齐简介
+              if (!picked.summary && picked.doubanUrl) {
+                try {
+                  const enr = await api(`/api/media/enrich?url=${encodeURIComponent(picked.doubanUrl)}&category=${encodeURIComponent(draft.category)}`);
+                  if (enr.detail) {
+                    if (enr.detail.summary && !sheet.querySelector('#pubSummary').value) {
+                      sheet.querySelector('#pubSummary').value = enr.detail.summary;
+                    }
+                    if (enr.detail.coverUrl && !sheet.querySelector('#pubCoverUrl').value) {
+                      sheet.querySelector('#pubCoverUrl').value = enr.detail.coverUrl;
+                    }
+                    if (enr.detail.creator && !sheet.querySelector('#pubCreator').value) {
+                      sheet.querySelector('#pubCreator').value = enr.detail.creator;
+                    }
+                  }
+                } catch {
+                  // ignore optional enrich error
+                }
+              }
             };
           });
         }
@@ -2677,7 +2969,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
         toast(err.message);
       } finally {
         btnSearch.disabled = false;
-        btnSearch.textContent = '🔍 搜资料';
+        btnSearch.textContent = '🔍 搜豆瓣/资料';
       }
     };
     btnSearch.onclick = runSearch;
@@ -2689,44 +2981,53 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     };
   }
 
-  // AI 智能解析网文文案
+  // 豆瓣预抓取 + AI 智能解析网文文案
   const btnAiExtract = sheet.querySelector('#btnAiExtract');
   if (btnAiExtract) {
     btnAiExtract.onclick = async () => {
       const raw = sheet.querySelector('#aiRawTextInput').value.trim() || sheet.querySelector('#pubTitle').value.trim();
-      if (!raw) return toast('请先粘贴一段文案或输入作品名');
+      if (!raw) return toast('请先粘贴书名、豆瓣链接或一段简介文案');
       btnAiExtract.disabled = true;
-      btnAiExtract.textContent = '🤖 AI 正在提取元数据...';
+      btnAiExtract.textContent = '🤖 正在去豆瓣与 AI 扒取资料...';
       try {
         const res = await api('/api/ai/parse', 'POST', { text: raw, category: draft.category });
         const p = res.parsed;
         draft.category = p.category || draft.category;
         draft.externalSource = 'ai_parsed';
+        if (Array.isArray(p.watchPlatforms)) {
+          p.watchPlatforms.forEach((plat) => draft.watchPlatforms.add(plat));
+        }
         sheet.querySelector('#pubTitle').value = p.title || '';
+        if (p.coverUrl) sheet.querySelector('#pubCoverUrl').value = p.coverUrl;
         sheet.querySelector('#pubGenres').value = (p.genres || []).join('，');
         sheet.querySelector('#pubRegion').value = p.regionLanguage || '';
         sheet.querySelector('#pubCreator').value = p.creator || '';
         sheet.querySelector('#pubYear').value = p.releaseYear || '';
         sheet.querySelector('#pubSummary').value = p.summary || '';
         syncCategoryUI();
-        toast(p.aiMode === 'live_api' ? '✨ AI 已自动补全全部标签与简介！' : '✨ 已用智能规则提取（配置 AI Key 后支持更准的联网知识补全）');
+        toast(
+          p.coverUrl
+            ? '✨ 已从豆瓣扒取到封面与简介，并由 AI 补全标签！'
+            : '✨ AI 已自动补全全部标签与简介！'
+        );
       } catch (err) {
         toast(err.message);
       } finally {
         btnAiExtract.disabled = false;
-        btnAiExtract.textContent = '🤖 调用 AI 自动识别题材、国家与简介';
+        btnAiExtract.textContent = '🤖 去豆瓣 + AI 自动扒取封面、简介、平台与标签';
       }
     };
   }
 
-  // 上传自定义封面
+  // 上传自定义封面（直传云端图片桶）
   sheet.querySelector('#pubCoverFile').onchange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
-      const compressed = await compressImageFile(file, 540, 0.82);
-      sheet.querySelector('#pubCoverUrl').value = compressed;
-      toast('封面已压缩就绪');
+      toast('正在压缩并上传封面...');
+      const cloudUrl = await uploadImageAndGetUrl(file, 540, 0.82);
+      sheet.querySelector('#pubCoverUrl').value = cloudUrl;
+      toast('封面已就绪');
     } catch (err) {
       toast(err.message);
     }
@@ -2756,13 +3057,14 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
 
   sheet.querySelector('#pubReviewImagesFile').onchange = async (e) => {
     const files = [...(e.target.files || [])];
+    if (files.length) toast('正在压缩并上传配图...');
     for (const f of files) {
       if (draft.imageUrls.length >= 4) {
         toast('每条评价最多附带 4 张配图哦');
         break;
       }
-      const dataUrl = await compressImageFile(f, 920, 0.78);
-      draft.imageUrls.push(dataUrl);
+      const cloudUrl = await uploadImageAndGetUrl(f, 920, 0.78);
+      draft.imageUrls.push(cloudUrl);
     }
     paintReviewImages();
   };
@@ -2824,6 +3126,12 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
 
     btn.disabled = true;
     btn.textContent = '发布中...';
+    const customPlats = (sheet.querySelector('#pubCustomPlatform')?.value || '')
+      .split(/[,，、/]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const finalPlatforms = [...new Set([...draft.watchPlatforms, ...customPlats])];
+
     try {
       const res = await api('/api/reviews/upsert', 'POST', {
         userId: state.currentUser.id,
@@ -2833,6 +3141,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
           title,
           coverUrl: sheet.querySelector('#pubCoverUrl').value.trim(),
           genres: sheet.querySelector('#pubGenres').value,
+          watchPlatforms: finalPlatforms,
           regionLanguage: sheet.querySelector('#pubRegion').value.trim(),
           releaseYear: sheet.querySelector('#pubYear').value.trim(),
           creator: sheet.querySelector('#pubCreator').value.trim(),
@@ -3028,7 +3337,8 @@ function openProfileEditModal() {
   sheet.querySelector('#profAvatarFile').onchange = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    avatarUrl = await compressImageFile(f, 220, 0.85);
+    toast('正在压缩并上传头像...');
+    avatarUrl = await uploadImageAndGetUrl(f, 240, 0.85);
     repaintPreview();
   };
   sheet.querySelector('#btnClearAvatarImg').onclick = () => {
@@ -3085,7 +3395,8 @@ function openStickerUploadModal() {
   sheet.querySelector('#stkFileInput').onchange = async (e) => {
     const f = e.target.files?.[0];
     if (!f) return;
-    stickerDataUrl = await compressImageFile(f, 180, 0.85);
+    toast('正在压缩并上传贴纸...');
+    stickerDataUrl = await uploadImageAndGetUrl(f, 200, 0.85);
     sheet.querySelector('#stkPreview').innerHTML =
       `<img src="${esc(stickerDataUrl)}" style="width:64px;height:64px;object-fit:contain;border-radius:8px;border:1px solid var(--border-light)" />`;
   };
