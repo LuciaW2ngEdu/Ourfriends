@@ -644,11 +644,15 @@ async function bootstrap() {
 
     if (!state._deepLinkHandled) {
       state._deepLinkHandled = true;
-      const noteId = new URLSearchParams(window.location.search).get('note');
+      const sp = new URLSearchParams(window.location.search);
+      const noteId = sp.get('note');
+      const mediaId = sp.get('media');
       if (noteId && state.reviews.some((r) => r.id === noteId)) {
-        const cleanUrl = window.location.pathname + window.location.hash;
-        window.history.replaceState({}, '', cleanUrl);
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
         openReviewNoteModal(noteId);
+      } else if (mediaId && state.mediaItems.some((m) => m.id === mediaId)) {
+        window.history.replaceState({}, '', window.location.pathname + window.location.hash);
+        openMediaDetailModal(mediaId);
       }
     }
   } catch (err) {
@@ -1961,7 +1965,8 @@ function renderMeTab() {
     comment_review: '评论了你的推荐',
     mention_review: '在推荐语里 @ 了你',
     mention_followup: '在追评里 @ 了你',
-    mention_comment: '在评论里 @ 了你'
+    mention_comment: '在评论里 @ 了你',
+    direct_recommend: '向你投喂了安利'
   };
   const notifsHtml = myNotifs.length
     ? myNotifs
@@ -1970,7 +1975,7 @@ function renderMeTab() {
           const actor = getUser(n.fromUserId);
           const media = getMedia(n.mediaId);
           return `
-            <div class="notif-item ${n.read ? '' : 'unread'}" data-open-notif="${esc(n.id)}" data-notif-rev="${esc(n.reviewId)}">
+            <div class="notif-item ${n.read ? '' : 'unread'}" data-open-notif="${esc(n.id)}" data-notif-rev="${esc(n.reviewId || '')}" data-notif-media="${esc(n.mediaId || '')}">
               <div style="display:flex;gap:8px;min-width:0;flex:1">
                 ${!n.read ? '<span class="notif-unread-dot"></span>' : ''}
                 <div style="min-width:0;flex:1">
@@ -2035,9 +2040,12 @@ function renderMeTab() {
     </div>
 
     <div class="card" style="margin-bottom:14px">
-      <div class="section-title">
+      <div class="section-title" style="gap:8px;flex-wrap:wrap">
         <span>🔔 互动消息${unreadNotifCnt > 0 ? ` (${unreadNotifCnt} 条未读)` : ''}</span>
-        ${unreadNotifCnt > 0 ? `<button id="btnReadAllNotifs" class="btn-secondary" style="padding:3px 10px;font-size:12px">全部已读</button>` : ''}
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" id="btnQuickBindWx" class="${me.hasWxPush ? 'pill-btn' : 'btn-secondary'}" style="padding:3px 10px;font-size:12px;${me.hasWxPush ? 'border-color:#B7D7C5;background:var(--bg-accent-soft);color:var(--accent);font-weight:650' : ''}">${me.hasWxPush ? '✓ 微信通知已开' : '💬 开启微信通知'}</button>
+          ${unreadNotifCnt > 0 ? `<button id="btnReadAllNotifs" class="btn-secondary" style="padding:3px 10px;font-size:12px">全部已读</button>` : ''}
+        </div>
       </div>
       ${notifsHtml}
     </div>
@@ -2215,10 +2223,13 @@ function renderMeTab() {
     };
   }
 
+  document.getElementById('btnQuickBindWx')?.addEventListener('click', () => openProfileEditModal(true));
+
   main.querySelectorAll('[data-open-notif]').forEach((el) => {
     el.onclick = () => {
       const nid = el.getAttribute('data-open-notif');
       const targetRevId = el.getAttribute('data-notif-rev');
+      const targetMediaId = el.getAttribute('data-notif-media');
       const foundN = state.notifications.find((x) => x.id === nid);
       if (foundN && !foundN.read) {
         foundN.read = true;
@@ -2227,8 +2238,10 @@ function renderMeTab() {
       }
       if (targetRevId && state.reviews.some((r) => r.id === targetRevId)) {
         openReviewNoteModal(targetRevId);
+      } else if (targetMediaId && state.mediaItems.some((m) => m.id === targetMediaId)) {
+        openMediaDetailModal(targetMediaId);
       } else {
-        toast('原评价已被删除');
+        toast('原内容已被删除');
         renderMeTab();
       }
     };
@@ -4205,12 +4218,13 @@ function openAuthModal() {
   };
 }
 
-// === 模态框 4：个人头像、配色与签名编辑 ===
-function openProfileEditModal() {
+// === 模态框 4：个人头像、配色、签名与微信互动提醒绑定 ===
+function openProfileEditModal(focusWx = false) {
   const me = state.currentUser;
   if (!me) return;
   let avatarUrl = me.avatarUrl || '';
   let avatarColor = me.avatarColor || '#2A6B4C';
+  let clearWxTokenFlag = false;
   const colors = ['#2E6F4E', '#C26D53', '#4A6B82', '#8C6239', '#6C5B7B', '#3D7A74', '#B85D6F'];
 
   const sheet = openModal(`
@@ -4218,13 +4232,13 @@ function openProfileEditModal() {
       <h2>编辑我的个人名片</h2>
       <button class="close-btn" data-close-modal>✕</button>
     </div>
-    <div style="display:flex;align-items:center;gap:14px;margin-bottom:14px">
+    <div style="display:flex;align-items:center;gap:14px;margin-bottom:14px;flex-wrap:wrap">
       <div id="profAvatarPreview">${renderAvatarHtml(me, 'avatar-md')}</div>
       <label class="btn-secondary" style="cursor:pointer">
-        📷 上传自定义头像图片
+        📷 上传头像
         <input id="profAvatarFile" type="file" accept="image/*" class="hidden" />
       </label>
-      <button type="button" id="btnClearAvatarImg" class="btn-secondary">用纯色文字头像</button>
+      <button type="button" id="btnClearAvatarImg" class="btn-secondary">纯色文字头像</button>
     </div>
     <div class="form-group">
       <label class="form-label">头像主题色</label>
@@ -4245,8 +4259,28 @@ function openProfileEditModal() {
       <label class="form-label">口味签名</label>
       <input id="profBio" class="form-input" value="${esc(me.bio || '')}" placeholder="如：无限流与悬疑剧爱好者" />
     </div>
+
+    <div id="wxPushBox" style="padding:11px 12px;border-radius:12px;background:var(--bg-page);border:1px solid var(--border-light);margin-bottom:14px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+        <span style="font-size:13px;font-weight:650">💬 微信互动通知 <span id="wxStatusBadge" class="${me.hasWxPush ? 'attitude-badge attitude-recommend' : 'genre-chip'}">${me.hasWxPush ? '已开启' : '未开启'}</span></span>
+        <a href="https://www.pushplus.plus" target="_blank" rel="noopener" style="font-size:12px;color:var(--accent);font-weight:600;text-decoration:none">扫码领免费 Token ↗</a>
+      </div>
+      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;line-height:1.45">
+        微信扫码登录 PushPlus 并关注公众号后，复制你的 Token 贴在下方，被评论或被 @ 时微信就会弹卡片直达该帖。
+      </div>
+      <div style="display:flex;gap:6px">
+        <input id="profWxToken" type="password" class="form-input" placeholder="${me.hasWxPush ? '已绑定（留空保持不变，输入新值可覆盖）' : '粘贴你的 PushPlus Token'}" />
+        <button type="button" id="btnTestWxPush" class="btn-secondary" style="white-space:nowrap;background:#fff">🔔 测试</button>
+        ${me.hasWxPush ? `<button type="button" id="btnUnbindWxPush" class="btn-secondary" style="white-space:nowrap">停用</button>` : ''}
+      </div>
+    </div>
+
     <button id="btnSaveProfile" class="btn-primary" style="width:100%;padding:10px">保存个人资料</button>
   `);
+
+  if (focusWx) {
+    setTimeout(() => sheet.querySelector('#profWxToken')?.focus(), 80);
+  }
 
   const repaintPreview = () => {
     const nn = sheet.querySelector('#profNickname').value || me.nickname;
@@ -4274,14 +4308,54 @@ function openProfileEditModal() {
     };
   });
 
+  const btnUnbind = sheet.querySelector('#btnUnbindWxPush');
+  if (btnUnbind) {
+    btnUnbind.onclick = () => {
+      clearWxTokenFlag = true;
+      sheet.querySelector('#profWxToken').value = '';
+      sheet.querySelector('#profWxToken').placeholder = '已标记停用（点下方保存生效）';
+      const badge = sheet.querySelector('#wxStatusBadge');
+      badge.className = 'genre-chip';
+      badge.textContent = '待停用';
+      btnUnbind.classList.add('hidden');
+    };
+  }
+
+  sheet.querySelector('#btnTestWxPush').onclick = async (e) => {
+    const btn = e.currentTarget;
+    const tok = sheet.querySelector('#profWxToken').value.trim();
+    btn.disabled = true;
+    btn.textContent = '发送中...';
+    try {
+      const res = await api('/api/profile/test-wx-push', 'POST', {
+        userId: me.id,
+        wxPushToken: tok
+      });
+      clearWxTokenFlag = false;
+      state.currentUser = res.user;
+      const badge = sheet.querySelector('#wxStatusBadge');
+      badge.className = 'attitude-badge attitude-recommend';
+      badge.textContent = '已开启';
+      toast('✅ 测试卡片已推到微信，快去微信看看！');
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔔 测试';
+    }
+  };
+
   sheet.querySelector('#btnSaveProfile').onclick = async () => {
     try {
+      const tok = sheet.querySelector('#profWxToken').value.trim();
       const res = await api('/api/profile/update', 'POST', {
         userId: me.id,
         nickname: sheet.querySelector('#profNickname').value,
         bio: sheet.querySelector('#profBio').value,
         avatarColor,
-        avatarUrl
+        avatarUrl,
+        wxPushToken: tok || undefined,
+        clearWxPushToken: clearWxTokenFlag && !tok
       });
       state.currentUser = res.user;
       closeModal();
