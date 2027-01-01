@@ -702,6 +702,13 @@ button, input, textarea, select {
 .comment-item {
   font-size: 13px;
   color: var(--text-main);
+  line-height: 1.5;
+  padding: 3px 0;
+}
+
+.comment-text-body {
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .comment-author {
@@ -712,14 +719,20 @@ button, input, textarea, select {
 .inline-reply-row {
   display: flex;
   gap: 6px;
+  align-items: flex-end;
 }
 
-.inline-reply-row input {
+.inline-reply-row input,
+.inline-reply-row textarea {
   flex: 1;
-  padding: 6px 10px;
-  border-radius: 8px;
+  padding: 7px 10px;
+  border-radius: 10px;
   border: 1px solid var(--border-strong);
   font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+  outline: none;
+  background: #fff;
 }
 
 /* 共享片单网格 */
@@ -1074,6 +1087,11 @@ button, input, textarea, select {
   font-size: 14px;
 }
 
+.form-textarea {
+  line-height: 1.55;
+  resize: vertical;
+}
+
 .form-input:focus, .form-textarea:focus, .form-select:focus {
   border-color: var(--accent);
 }
@@ -1312,10 +1330,11 @@ button, input, textarea, select {
 .wf-excerpt {
   font-size: 12px;
   color: var(--text-secondary);
-  line-height: 1.45;
+  line-height: 1.48;
   margin-bottom: 8px;
+  white-space: pre-line;
   display: -webkit-box;
-  -webkit-line-clamp: 2;
+  -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
@@ -1802,4 +1821,146 @@ button, input, textarea, select {
 
 .ny-close-btn:hover {
   background: rgba(255, 255, 255, 0.24);
+}
+
+/* === 内联 @好友候选条与正文高亮、草稿箱、评论编辑与互动通知 === */
+.inline-at-tag {
+  color: var(--accent);
+  font-weight: 650;
+  background: var(--bg-accent-soft);
+  padding: 0 5px;
+  border-radius: 5px;
+  margin: 0 1px;
+}
+
+.inline-mention-pop {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 9px;
+  margin-top: 6px;
+  border-radius: 11px;
+  background: var(--bg-page);
+  border: 1px solid #C5DFD0;
+}
+
+.inline-mention-chip {
+  border: 1px solid #B7D7C5;
+  background: #fff;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 99px;
+  cursor: pointer;
+}
+
+.inline-mention-chip:hover {
+  background: var(--accent);
+  color: #fff;
+}
+
+.text-link-btn {
+  border: none;
+  background: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0;
+}
+
+.text-link-btn.accent {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.comment-edit-box {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-restore-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  margin-bottom: 11px;
+  border-radius: 10px;
+  background: #FEF9EC;
+  border: 1px solid #F1DFB6;
+  font-size: 12.5px;
+  color: #8A5A10;
+}
+
+.draft-tray-panel {
+  margin-bottom: 12px;
+  padding: 9px 11px;
+  border-radius: 12px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.draft-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 9px;
+  background: #fff;
+  border: 1px solid var(--border-light);
+}
+
+.notif-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-light);
+  margin-bottom: 8px;
+  cursor: pointer;
+  transition: border-color 0.14s ease;
+}
+
+.notif-item:hover {
+  border-color: var(--accent);
+}
+
+.notif-item.unread {
+  background: #F2F9F5;
+  border-color: #BBDCCB;
+}
+
+.notif-unread-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #DC2626;
+  display: inline-block;
+  flex-shrink: 0;
+  margin-top: 6px;
+}
+
+.header-unread-badge {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: #DC2626;
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }

@@ -156,6 +156,8 @@ const state = {
   partyResult: null,
   openPickerReviewId: null,
   revealedSpoilers: new Set(),
+  beforeBackdropClose: null,
+  _deepLinkHandled: false,
 
   currentUser: null,
   storageMode: 'local_file',
@@ -167,6 +169,7 @@ const state = {
   reviews: [],
   reactions: [],
   recommendations: [],
+  notifications: [],
   resources: [],
   tasteProfiles: {},
   monthlyDigests: {}
@@ -231,6 +234,192 @@ function toast(msg) {
   el.textContent = msg;
   wrap.appendChild(el);
   setTimeout(() => el.remove(), 2600);
+}
+
+function escRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+// 渲染正文中的换行安全转义与 @友邻昵称 高亮
+function renderRichText(str) {
+  let html = esc(str);
+  if (!html.includes('@') || !Array.isArray(state.users) || state.users.length === 0) {
+    return html;
+  }
+  const sortedUsers = [...state.users]
+    .filter((u) => u && u.nickname)
+    .sort((a, b) => String(b.nickname).length - String(a.nickname).length);
+  for (const u of sortedUsers) {
+    const token = `@${esc(u.nickname)}`;
+    const re = new RegExp(escRegex(token), 'gi');
+    html = html.replace(re, `<span class="inline-at-tag">${token}</span>`);
+  }
+  return html;
+}
+
+// 多行文本框随换行自动增高
+function enableAutoGrow(ta, maxPx = 260) {
+  if (!ta) return;
+  const resize = () => {
+    ta.style.height = 'auto';
+    const next = Math.min(maxPx, Math.max(ta.scrollHeight, 36));
+    ta.style.height = `${next}px`;
+  };
+  ta.addEventListener('input', resize);
+  setTimeout(resize, 0);
+}
+
+// 文本框内输入 @ 或点击 @好友 按钮时弹出候选条并在光标处插入 @昵称
+function attachInlineMentionHelper(textarea, { triggerBtn = null, anchorEl = null, placeBefore = false } = {}) {
+  if (!textarea) return;
+  const others = () => state.users.filter((u) => u && u.id !== state.currentUser?.id);
+  const pop = document.createElement('div');
+  pop.className = 'inline-mention-pop hidden';
+  const targetAnchor = anchorEl || textarea;
+  targetAnchor.insertAdjacentElement(placeBefore ? 'beforebegin' : 'afterend', pop);
+
+  let activeRange = null;
+
+  const hidePop = () => {
+    pop.classList.add('hidden');
+    pop.innerHTML = '';
+    activeRange = null;
+  };
+
+  const insertNick = (nickname) => {
+    const val = textarea.value || '';
+    const start = activeRange ? activeRange.start : (textarea.selectionStart ?? val.length);
+    const end = activeRange ? activeRange.end : (textarea.selectionEnd ?? val.length);
+    const needLeadingSpace = start > 0 && !/[\s\n，。！？、；：（(]/.test(val[start - 1]);
+    const token = `${needLeadingSpace ? ' ' : ''}@${nickname} `;
+    textarea.value = val.slice(0, start) + token + val.slice(end);
+    const nextPos = start + token.length;
+    textarea.focus();
+    textarea.setSelectionRange(nextPos, nextPos);
+    hidePop();
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  const showCandidates = (queryStr, rangeObj) => {
+    const q = String(queryStr || '').toLowerCase();
+    const list = others().filter((u) => !q || u.nickname.toLowerCase().includes(q));
+    if (list.length === 0) {
+      hidePop();
+      return;
+    }
+    activeRange = rangeObj;
+    pop.innerHTML =
+      `<span style="font-size:11.5px;color:var(--text-muted)">提及好友：</span>` +
+      list
+        .map(
+          (u) => `<button type="button" class="inline-mention-chip" data-ins-nick="${esc(u.nickname)}">@${esc(u.nickname)}</button>`
+        )
+        .join('');
+    pop.classList.remove('hidden');
+    pop.querySelectorAll('[data-ins-nick]').forEach((b) => {
+      b.onmousedown = (ev) => ev.preventDefault();
+      b.onclick = () => insertNick(b.getAttribute('data-ins-nick'));
+    });
+  };
+
+  const checkAtCursor = () => {
+    const pos = textarea.selectionStart ?? 0;
+    const before = (textarea.value || '').slice(0, pos);
+    const m = before.match(/(?:^|[\s\n，。！？、；：（(])@([^\s@，。！？、；：）)\n]{0,16})$/);
+    if (!m) {
+      hidePop();
+      return;
+    }
+    const query = m[1] || '';
+    const atIdx = before.lastIndexOf('@');
+    showCandidates(query, { start: atIdx, end: pos });
+  };
+
+  textarea.addEventListener('input', checkAtCursor);
+  textarea.addEventListener('click', checkAtCursor);
+  textarea.addEventListener('keyup', (e) => {
+    if (e.key === 'Escape') hidePop();
+    else if (['ArrowLeft', 'ArrowRight', 'Backspace'].includes(e.key)) checkAtCursor();
+  });
+  textarea.addEventListener('blur', () => setTimeout(hidePop, 180));
+
+  if (triggerBtn) {
+    triggerBtn.onclick = () => {
+      if (others().length === 0) return toast('圈内还没有其他已注册好友哦');
+      if (!pop.classList.contains('hidden')) {
+        hidePop();
+        return;
+      }
+      const pos = textarea.selectionStart ?? textarea.value.length;
+      showCandidates('', { start: pos, end: pos });
+      textarea.focus();
+    };
+  }
+}
+
+// === 本地草稿箱与实时自动防丢草稿 ===
+function getDraftOwnerKey() {
+  return state.currentUser?.id || 'guest';
+}
+
+function loadAutoDraft() {
+  try {
+    const raw = localStorage.getItem(`fmd_autodraft_${getDraftOwnerKey()}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveAutoDraft(data) {
+  try {
+    localStorage.setItem(`fmd_autodraft_${getDraftOwnerKey()}`, JSON.stringify(data));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearAutoDraft() {
+  try {
+    localStorage.removeItem(`fmd_autodraft_${getDraftOwnerKey()}`);
+  } catch {
+    // ignore
+  }
+}
+
+function loadSavedDrafts() {
+  try {
+    const raw = localStorage.getItem(`fmd_drafts_${getDraftOwnerKey()}`);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveSavedDraftsList(list) {
+  try {
+    localStorage.setItem(`fmd_drafts_${getDraftOwnerKey()}`, JSON.stringify(list.slice(0, 20)));
+  } catch {
+    // ignore
+  }
+}
+
+function upsertSavedDraft(draftObj) {
+  const list = loadSavedDrafts();
+  const id = draftObj.draftId || `dft_${Date.now().toString(36)}`;
+  const entry = { ...draftObj, draftId: id, savedAt: new Date().toISOString() };
+  const idx = list.findIndex((d) => d.draftId === id);
+  if (idx !== -1) list.splice(idx, 1);
+  list.unshift(entry);
+  saveSavedDraftsList(list);
+  return entry;
+}
+
+function removeSavedDraft(draftId) {
+  if (!draftId) return;
+  const list = loadSavedDrafts().filter((d) => d.draftId !== draftId);
+  saveSavedDraftsList(list);
 }
 
 async function api(path, method = 'GET', body = null) {
@@ -431,6 +620,7 @@ async function bootstrap() {
     state.reviews = data.reviews || [];
     state.reactions = data.reactions || [];
     state.recommendations = data.recommendations || [];
+    state.notifications = data.notifications || [];
     state.resources = data.resources || [];
     state.tasteProfiles = data.tasteProfiles || {};
     state.monthlyDigests = data.monthlyDigests || {};
@@ -451,6 +641,16 @@ async function bootstrap() {
 
     syncHeaderUI();
     renderActiveTab();
+
+    if (!state._deepLinkHandled) {
+      state._deepLinkHandled = true;
+      const noteId = new URLSearchParams(window.location.search).get('note');
+      if (noteId && state.reviews.some((r) => r.id === noteId)) {
+        const cleanUrl = window.location.pathname + window.location.hash;
+        window.history.replaceState({}, '', cleanUrl);
+        openReviewNoteModal(noteId);
+      }
+    }
   } catch (err) {
     document.getElementById('mainContent').innerHTML =
       `<div class="empty-state">加载失败：${esc(err.message)}</div>`;
@@ -499,6 +699,14 @@ function syncHeaderUI() {
     demoBar.classList.add('hidden');
   }
 
+  const pendingRecCount = state.currentUser
+    ? state.recommendations.filter((r) => r.toUserId === state.currentUser.id && r.status === 'pending').length
+    : 0;
+  const unreadNotifCount = state.currentUser
+    ? state.notifications.filter((n) => !n.read).length
+    : 0;
+  const totalUnread = pendingRecCount + unreadNotifCount;
+
   const avEl = document.getElementById('headerAvatar');
   const nameEl = document.getElementById('headerNickname');
   if (state.currentUser) {
@@ -506,20 +714,19 @@ function syncHeaderUI() {
     avEl.innerHTML = state.currentUser.avatarUrl
       ? `<img src="${esc(state.currentUser.avatarUrl)}" alt="av" />`
       : esc(state.currentUser.nickname.slice(0, 1));
-    nameEl.textContent = state.currentUser.nickname;
+    nameEl.innerHTML = totalUnread > 0
+      ? `${esc(state.currentUser.nickname)} <span class="header-unread-badge">${totalUnread}</span>`
+      : esc(state.currentUser.nickname);
   } else {
     avEl.style.background = '#8E938B';
     avEl.textContent = '?';
     nameEl.textContent = '登录/加入';
   }
 
-  // 待吃安利箱未读红点
+  // 底部「我的小馆」未读红点（合并互动消息 + 待查收投喂）
   const redDot = document.getElementById('inboxRedDot');
-  const pendingCount = state.currentUser
-    ? state.recommendations.filter((r) => r.toUserId === state.currentUser.id && r.status === 'pending').length
-    : 0;
-  if (pendingCount > 0) {
-    redDot.textContent = String(pendingCount);
+  if (totalUnread > 0) {
+    redDot.textContent = String(totalUnread);
     redDot.classList.remove('hidden');
   } else {
     redDot.classList.add('hidden');
@@ -769,7 +976,7 @@ function renderFollowUpsTimelineHtml(rev, canDelete = false) {
               <div class="${spCls}">
                 ${fu.isSpoiler ? `<div class="spoiler-banner" data-reveal-spoiler="${esc(spKey)}">⚠️ 本条追评含剧透 · ${revealed ? '点击折叠' : '点击查看'}</div>` : ''}
                 <div class="spoiler-inner">
-                  ${fu.content ? `<p class="review-text" style="font-size:13.5px">${esc(fu.content)}</p>` : ''}
+                  ${fu.content ? `<p class="review-text" style="font-size:13.5px">${renderRichText(fu.content)}</p>` : ''}
                   ${imgs}
                 </div>
               </div>
@@ -861,10 +1068,30 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
          ${comments
            .map((c) => {
              const cu = getUser(c.userId);
+             const isMyComment = state.currentUser && state.currentUser.id === c.userId;
+             const canDelComment = Boolean(isMyComment || state.currentUser?.isAdmin);
              const cImgs = Array.isArray(c.imageUrls) && c.imageUrls.length > 0
                ? `<div class="comment-imgs">${c.imageUrls.map((u) => `<img src="${esc(u)}" alt="评论配图" data-zoom-img="${esc(u)}" />`).join('')}</div>`
                : '';
-             return `<div class="comment-item"><span class="comment-author">${esc(cu.nickname)}：</span>${esc(c.commentText || '')}${cImgs}</div>`;
+             return `
+               <div class="comment-item">
+                 <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px">
+                   <div class="comment-text-body"><span class="comment-author">${esc(cu.nickname)}：</span>${renderRichText(c.commentText || '')}${c.updatedAt ? ' <span style="font-size:11px;color:var(--text-muted)">(已改)</span>' : ''}</div>
+                   <div style="display:flex;gap:7px;flex-shrink:0">
+                     ${isMyComment ? `<button type="button" class="text-link-btn accent" data-inline-edit-cmt="${esc(c.id)}">修改</button>` : ''}
+                     ${canDelComment ? `<button type="button" class="text-link-btn" data-inline-del-cmt="${esc(c.id)}">删除</button>` : ''}
+                   </div>
+                 </div>
+                 ${cImgs}
+                 ${isMyComment ? `
+                 <div class="comment-edit-box hidden" id="inlineCmtEdit_${esc(c.id)}">
+                   <textarea class="form-textarea" rows="2" enterkeyhint="enter" data-inline-cmt-ta="${esc(c.id)}">${esc(c.commentText || '')}</textarea>
+                   <div style="display:flex;justify-content:flex-end;gap:6px">
+                     <button type="button" class="btn-secondary" style="padding:3px 10px;font-size:12px" data-inline-cancel-cmt="${esc(c.id)}">取消</button>
+                     <button type="button" class="btn-primary" style="padding:3px 11px;font-size:12px" data-inline-save-cmt="${esc(c.id)}">保存</button>
+                   </div>
+                 </div>` : ''}
+               </div>`;
            })
            .join('')}
        </div>`
@@ -916,7 +1143,7 @@ function renderReviewCardHtml(rev, { showMediaSnippet = true } = {}) {
       <div class="review-body ${spoilerCls}" id="revBody_${esc(rev.id)}">
         ${rev.isSpoiler ? `<div class="spoiler-banner" data-reveal-spoiler="${esc(rev.id)}">⚠️ 含剧透预警 · ${isRevealed ? '点击重新折叠' : '点击拨开毛玻璃查看'}</div>` : ''}
         <div class="spoiler-inner">
-          ${rev.content ? `<p class="review-text">${esc(rev.content)}</p>` : ''}
+          ${rev.content ? `<p class="review-text">${renderRichText(rev.content)}</p>` : ''}
           ${imagesHtml}
         </div>
       </div>` : ''}
@@ -964,12 +1191,12 @@ function renderStickerPickerHtml(reviewId) {
         ${customs}
       </div>
       <div id="replyImgsPreview_${esc(reviewId)}" class="composer-img-preview-bar hidden"></div>
-      <div class="inline-reply-row">
+      <div class="inline-reply-row" id="inlineReplyRow_${esc(reviewId)}">
         <label class="btn-secondary" style="padding:5px 9px;font-size:13px;background:#fff;cursor:pointer" title="添加图片">
           🖼️
           <input type="file" accept="image/*" multiple class="hidden" data-reply-img-file="${esc(reviewId)}" />
         </label>
-        <input type="text" placeholder="写评论..." id="replyInput_${esc(reviewId)}" />
+        <textarea rows="1" enterkeyhint="enter" placeholder="写评论（可换行，输入 @ 提好友）..." id="replyInput_${esc(reviewId)}"></textarea>
         <button class="btn-primary" style="padding:6px 12px;font-size:12.5px" data-send-reply="${esc(reviewId)}">发送</button>
       </div>
     </div>
@@ -1062,6 +1289,13 @@ function bindReviewCardEvents(container, onAfterMutation = null) {
     };
   });
 
+  container.querySelectorAll('[id^="replyInput_"]').forEach((ta) => {
+    enableAutoGrow(ta, 120);
+    const revId = ta.id.replace('replyInput_', '');
+    const rowEl = container.querySelector(`#inlineReplyRow_${revId}`);
+    attachInlineMentionHelper(ta, { anchorEl: rowEl || ta, placeBefore: true });
+  });
+
   container.querySelectorAll('[data-send-reply]').forEach((btn) => {
     btn.onclick = async () => {
       if (!ensureLoggedIn()) return;
@@ -1079,6 +1313,66 @@ function bindReviewCardEvents(container, onAfterMutation = null) {
           imageUrls
         });
         state.openPickerReviewId = null;
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
+
+  container.querySelectorAll('[data-inline-edit-cmt]').forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.getAttribute('data-inline-edit-cmt');
+      const box = container.querySelector(`#inlineCmtEdit_${cid}`);
+      if (!box) return;
+      box.classList.toggle('hidden');
+      const ta = box.querySelector('textarea');
+      if (ta && !box.classList.contains('hidden')) {
+        enableAutoGrow(ta, 150);
+        if (!ta.dataset.mentionBound) {
+          ta.dataset.mentionBound = '1';
+          attachInlineMentionHelper(ta);
+        }
+        ta.focus();
+      }
+    };
+  });
+
+  container.querySelectorAll('[data-inline-cancel-cmt]').forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.getAttribute('data-inline-cancel-cmt');
+      container.querySelector(`#inlineCmtEdit_${cid}`)?.classList.add('hidden');
+    };
+  });
+
+  container.querySelectorAll('[data-inline-save-cmt]').forEach((btn) => {
+    btn.onclick = async () => {
+      const cid = btn.getAttribute('data-inline-save-cmt');
+      const ta = container.querySelector(`[data-inline-cmt-ta="${cid}"]`);
+      const text = ta?.value.trim() || '';
+      try {
+        await api('/api/reactions/update', 'POST', {
+          userId: state.currentUser.id,
+          reactionId: cid,
+          commentText: text
+        });
+        toast('评论已修改');
+        await refresh();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  });
+
+  container.querySelectorAll('[data-inline-del-cmt]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!confirm('删除这条评论？')) return;
+      try {
+        await api('/api/reactions/delete', 'POST', {
+          userId: state.currentUser.id,
+          reactionId: btn.getAttribute('data-inline-del-cmt')
+        });
+        toast('已删除评论');
         await refresh();
       } catch (err) {
         toast(err.message);
@@ -1661,6 +1955,70 @@ function renderMeTab() {
     (r) => state.meStatusFilter === 'all' || r.watchStatus === state.meStatusFilter
   );
 
+  const myNotifs = state.notifications || [];
+  const unreadNotifCnt = myNotifs.filter((n) => !n.read).length;
+  const kindLabelMap = {
+    comment_review: '评论了你的推荐',
+    mention_review: '在推荐语里 @ 了你',
+    mention_followup: '在追评里 @ 了你',
+    mention_comment: '在评论里 @ 了你'
+  };
+  const notifsHtml = myNotifs.length
+    ? myNotifs
+        .slice(0, 15)
+        .map((n) => {
+          const actor = getUser(n.fromUserId);
+          const media = getMedia(n.mediaId);
+          return `
+            <div class="notif-item ${n.read ? '' : 'unread'}" data-open-notif="${esc(n.id)}" data-notif-rev="${esc(n.reviewId)}">
+              <div style="display:flex;gap:8px;min-width:0;flex:1">
+                ${!n.read ? '<span class="notif-unread-dot"></span>' : ''}
+                <div style="min-width:0;flex:1">
+                  <div style="font-size:13px">
+                    <strong>${esc(actor.nickname)}</strong> ${esc(kindLabelMap[n.kind] || '与你互动了')}
+                    <strong style="color:var(--accent)">${media ? `《${esc(media.title)}》` : ''}</strong>
+                  </div>
+                  ${n.snippet ? `<div style="font-size:12.5px;color:var(--text-secondary);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">“${esc(n.snippet)}”</div>` : ''}
+                </div>
+              </div>
+              <span style="font-size:11.5px;color:var(--text-muted);flex-shrink:0">${formatDate(n.createdAt)}</span>
+            </div>`;
+        })
+        .join('')
+    : `<div style="font-size:13px;color:var(--text-muted)">有人评论你的帖子或在推荐语/评论里 @ 你时，都会第一时间出现在这里</div>`;
+
+  const savedDrafts = loadSavedDrafts();
+  const autoDft = loadAutoDraft();
+  const hasAutoDft = Boolean(autoDft && (autoDft.title || autoDft.content || (autoDft.imageUrls && autoDft.imageUrls.length)));
+  const draftsCardHtml = (savedDrafts.length > 0 || hasAutoDft)
+    ? `<div class="card" style="margin-bottom:14px">
+         <h3 class="section-title">📂 我的草稿箱 (${savedDrafts.length + (hasAutoDft ? 1 : 0)})</h3>
+         ${hasAutoDft ? `
+           <div class="draft-row" style="margin-bottom:6px;background:#FEF9EC;border-color:#F1DFB6">
+             <div style="min-width:0;flex:1;cursor:pointer" id="btnMeResumeAutoDraft">
+               <div style="font-size:13px;font-weight:650">📝 ${esc(autoDft.title || '未命名草稿')} <span class="genre-chip">自动保存</span></div>
+               <div style="font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((autoDft.content || '点击继续编辑').slice(0, 42))}</div>
+             </div>
+             <button type="button" class="btn-primary" style="padding:4px 10px;font-size:12px" id="btnMeOpenAutoDraft">继续写</button>
+           </div>` : ''}
+         ${savedDrafts
+           .map(
+             (d) => `
+             <div class="draft-row" style="margin-bottom:6px">
+               <div style="min-width:0;flex:1;cursor:pointer" data-me-load-draft="${esc(d.draftId)}">
+                 <div style="font-size:13px;font-weight:650">${esc(d.title || '未填作品名')} <span class="cat-tag">${esc(CATEGORY_META[d.category]?.label || '作品')}</span></div>
+                 <div style="font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((d.content || '暂无正文').slice(0, 42))}</div>
+               </div>
+               <div style="display:flex;gap:5px;flex-shrink:0">
+                 <button type="button" class="btn-primary" style="padding:4px 10px;font-size:12px" data-me-load-draft="${esc(d.draftId)}">继续写</button>
+                 <button type="button" class="btn-secondary" style="padding:4px 8px;font-size:12px" data-me-del-draft="${esc(d.draftId)}">✕</button>
+               </div>
+             </div>`
+           )
+           .join('')}
+       </div>`
+    : '';
+
   main.innerHTML = `
     <div class="card" style="margin-bottom:14px;display:flex;align-items:center;justify-content:space-between;gap:12px">
       <div style="display:flex;align-items:center;gap:12px">
@@ -1677,10 +2035,20 @@ function renderMeTab() {
     </div>
 
     <div class="card" style="margin-bottom:14px">
-      <h3 class="section-title">📮 待吃安利箱（朋友 @ 我）</h3>
+      <div class="section-title">
+        <span>🔔 互动消息${unreadNotifCnt > 0 ? ` (${unreadNotifCnt} 条未读)` : ''}</span>
+        ${unreadNotifCnt > 0 ? `<button id="btnReadAllNotifs" class="btn-secondary" style="padding:3px 10px;font-size:12px">全部已读</button>` : ''}
+      </div>
+      ${notifsHtml}
+    </div>
+
+    <div class="card" style="margin-bottom:14px">
+      <h3 class="section-title">📮 待吃安利箱（专程投喂）</h3>
       ${inboxHtml}
       ${sentFeedbackHtml}
     </div>
+
+    ${draftsCardHtml}
 
     <div class="digest-box" style="margin-bottom:14px">
       <div class="section-title">
@@ -1836,6 +2204,54 @@ function renderMeTab() {
       if (rev) openPublishModal(getMedia(rev.mediaId), rev);
     };
   });
+
+  const btnReadAll = document.getElementById('btnReadAllNotifs');
+  if (btnReadAll) {
+    btnReadAll.onclick = async () => {
+      state.notifications.forEach((n) => { n.read = true; });
+      syncHeaderUI();
+      renderMeTab();
+      await api('/api/notifications/read', 'POST', { userId: me.id, all: true }).catch(() => {});
+    };
+  }
+
+  main.querySelectorAll('[data-open-notif]').forEach((el) => {
+    el.onclick = () => {
+      const nid = el.getAttribute('data-open-notif');
+      const targetRevId = el.getAttribute('data-notif-rev');
+      const foundN = state.notifications.find((x) => x.id === nid);
+      if (foundN && !foundN.read) {
+        foundN.read = true;
+        syncHeaderUI();
+        api('/api/notifications/read', 'POST', { userId: me.id, notificationId: nid }).catch(() => {});
+      }
+      if (targetRevId && state.reviews.some((r) => r.id === targetRevId)) {
+        openReviewNoteModal(targetRevId);
+      } else {
+        toast('原评价已被删除');
+        renderMeTab();
+      }
+    };
+  });
+
+  const resumeAuto = () => openPublishModal();
+  document.getElementById('btnMeResumeAutoDraft')?.addEventListener('click', resumeAuto);
+  document.getElementById('btnMeOpenAutoDraft')?.addEventListener('click', resumeAuto);
+
+  main.querySelectorAll('[data-me-load-draft]').forEach((el) => {
+    el.onclick = () => {
+      const d = loadSavedDrafts().find((x) => x.draftId === el.getAttribute('data-me-load-draft'));
+      if (d) openPublishModal(null, null, d);
+    };
+  });
+
+  main.querySelectorAll('[data-me-del-draft]').forEach((btn) => {
+    btn.onclick = () => {
+      removeSavedDraft(btn.getAttribute('data-me-del-draft'));
+      toast('已移除草稿');
+      renderMeTab();
+    };
+  });
 }
 
 // === 模态框 0：小红书式单篇评价笔记详情（初评 + 时间线追评 + 表情包 + 底部评论盖楼）===
@@ -1844,6 +2260,16 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
   if (!rev) return;
   const media = getMedia(rev.mediaId);
   if (!media) return;
+
+  if (state.currentUser) {
+    const unreadForThis = state.notifications.filter((n) => n.reviewId === rev.id && !n.read);
+    if (unreadForThis.length > 0) {
+      unreadForThis.forEach((n) => { n.read = true; });
+      syncHeaderUI();
+      if (state.activeTab === 'me') renderMeTab();
+      api('/api/notifications/read', 'POST', { userId: state.currentUser.id, reviewId: rev.id }).catch(() => {});
+    }
+  }
   const author = getUser(rev.userId);
   const isMine = state.currentUser?.id === rev.userId;
   const statusInfo = getStatusMeta(media.category, rev.watchStatus);
@@ -1935,7 +2361,7 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
     <div class="review-body ${spoilerCls}" style="margin:12px 0">
       ${rev.isSpoiler ? `<div class="spoiler-banner" data-note-spoiler="${esc(rev.id)}">⚠️ 初评含剧透 · ${isRevealed ? '点击折叠' : '点击拨开查看'}</div>` : ''}
       <div class="spoiler-inner">
-        <p class="review-text" style="font-size:15px;line-height:1.65">${esc(rev.content || '（未写初评文字）')}</p>
+        <p class="review-text" style="font-size:15px;line-height:1.65">${rev.content ? renderRichText(rev.content) : '（未写初评文字）'}</p>
         ${imagesHtml}
       </div>
     </div>
@@ -1981,13 +2407,14 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
           </select>
         </div>
       </div>
-      <textarea id="fuContent" class="form-textarea" rows="3" placeholder="补充新的感受..."></textarea>
+      <textarea id="fuContent" class="form-textarea" rows="3" enterkeyhint="enter" placeholder="补充新的感受（可换行，输入 @ 提好友）..."></textarea>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:7px;flex-wrap:wrap;gap:8px">
-        <div style="display:flex;align-items:center;gap:10px">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <label class="btn-secondary" style="padding:4px 9px;font-size:12px;background:#fff;cursor:pointer">
             📷 附图
             <input id="fuImgFile" type="file" accept="image/*" multiple class="hidden" />
           </label>
+          <button type="button" id="btnFuInsertAt" class="btn-secondary" style="padding:4px 9px;font-size:12px;background:#fff">@好友</button>
           <label style="font-size:12px;color:#9A6316;cursor:pointer;display:flex;align-items:center;gap:3px">
             <input type="checkbox" id="fuSpoiler" /> 含剧透
           </label>
@@ -2015,7 +2442,8 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
         ? comments
             .map((c) => {
               const cu = getUser(c.userId);
-              const canDelC = state.currentUser && (state.currentUser.id === c.userId || state.currentUser.isAdmin);
+              const isMyC = Boolean(state.currentUser && state.currentUser.id === c.userId);
+              const canDelC = Boolean(isMyC || state.currentUser?.isAdmin);
               const cImgs = Array.isArray(c.imageUrls) && c.imageUrls.length > 0
                 ? `<div class="comment-imgs">${c.imageUrls.map((u) => `<img src="${esc(u)}" alt="评论截图" data-zoom-img="${esc(u)}" />`).join('')}</div>`
                 : '';
@@ -2023,15 +2451,24 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
                 <div class="xhs-comment-row">
                   ${renderAvatarHtml(cu, 'mini-avatar')}
                   <div style="flex:1;min-width:0">
-                    <div style="display:flex;align-items:center;justify-content:space-between">
-                      <span style="font-size:12.5px;font-weight:650;color:var(--text-secondary)">${esc(cu.nickname)} <span style="font-weight:400;color:var(--text-muted);margin-left:4px">${formatDate(c.createdAt)}</span></span>
-                      <div style="display:flex;gap:8px">
-                        <button type="button" style="border:none;background:none;color:var(--accent);font-size:12px;cursor:pointer;padding:0" data-reply-nick="${esc(cu.nickname)}">回复</button>
-                        ${canDelC ? `<button type="button" style="border:none;background:none;color:var(--text-muted);font-size:12px;cursor:pointer;padding:0" data-del-comment="${esc(c.id)}">删除</button>` : ''}
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+                      <span style="font-size:12.5px;font-weight:650;color:var(--text-secondary)">${esc(cu.nickname)} <span style="font-weight:400;color:var(--text-muted);margin-left:4px">${formatDate(c.createdAt)}${c.updatedAt ? ' · 已改' : ''}</span></span>
+                      <div style="display:flex;gap:9px;flex-shrink:0">
+                        <button type="button" class="text-link-btn accent" data-reply-nick="${esc(cu.nickname)}">回复</button>
+                        ${isMyC ? `<button type="button" class="text-link-btn accent" data-edit-comment="${esc(c.id)}">修改</button>` : ''}
+                        ${canDelC ? `<button type="button" class="text-link-btn" data-del-comment="${esc(c.id)}">删除</button>` : ''}
                       </div>
                     </div>
-                    ${c.commentText ? `<div style="font-size:13.5px;color:var(--text-main);margin-top:2px;word-break:break-word">${esc(c.commentText)}</div>` : ''}
+                    ${c.commentText ? `<div class="comment-text-body" style="font-size:13.5px;color:var(--text-main);margin-top:2px">${renderRichText(c.commentText)}</div>` : ''}
                     ${cImgs}
+                    ${isMyC ? `
+                    <div class="comment-edit-box hidden" id="noteEditCmt_${esc(c.id)}">
+                      <textarea class="form-textarea" rows="2" enterkeyhint="enter" data-note-cmt-ta="${esc(c.id)}">${esc(c.commentText || '')}</textarea>
+                      <div style="display:flex;justify-content:flex-end;gap:6px">
+                        <button type="button" class="btn-secondary" style="padding:3px 10px;font-size:12px" data-cancel-edit-cmt="${esc(c.id)}">取消</button>
+                        <button type="button" class="btn-primary" style="padding:3px 11px;font-size:12px" data-save-edit-cmt="${esc(c.id)}">保存</button>
+                      </div>
+                    </div>` : ''}
                   </div>
                 </div>`;
             })
@@ -2042,12 +2479,12 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
     <!-- 吸底带图评论发送框 -->
     <div class="xhs-sticky-composer-wrap">
       <div id="noteCommentImgsPreview" class="composer-img-preview-bar hidden"></div>
-      <div class="xhs-sticky-composer">
+      <div class="xhs-sticky-composer" id="noteStickyComposerRow" style="align-items:flex-end">
         <label class="btn-secondary" style="border-radius:99px;padding:7px 11px;background:var(--bg-page);cursor:pointer;flex-shrink:0" title="添加图片">
           🖼️
           <input id="noteCommentImgFile" type="file" accept="image/*" multiple class="hidden" />
         </label>
-        <input id="noteCommentInput" class="form-input" style="border-radius:99px" placeholder="写评论..." />
+        <textarea id="noteCommentInput" class="form-textarea" rows="1" enterkeyhint="enter" style="border-radius:16px;resize:none;padding:8px 12px;min-height:36px;max-height:112px" placeholder="写评论（可换行，输入 @ 提好友）..."></textarea>
         <button type="button" id="btnNoteSendComment" class="btn-primary" style="border-radius:99px;white-space:nowrap">发送</button>
       </div>
     </div>
@@ -2089,15 +2526,18 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
   const btnToggleFu = sheet.querySelector('#btnToggleFuComposer');
   if (btnToggleFu) {
     const fuBox = sheet.querySelector('#fuComposerBox');
+    const fuTa = sheet.querySelector('#fuContent');
+    enableAutoGrow(fuTa, 220);
+    attachInlineMentionHelper(fuTa, { triggerBtn: sheet.querySelector('#btnFuInsertAt') });
     const fuImages = [];
     btnToggleFu.onclick = () => {
       fuBox.classList.toggle('hidden');
       if (!fuBox.classList.contains('hidden')) {
-        sheet.querySelector('#fuContent')?.focus();
+        fuTa?.focus();
       }
     };
     if (autoOpenFollowUp) {
-      setTimeout(() => sheet.querySelector('#fuContent')?.focus(), 80);
+      setTimeout(() => fuTa?.focus(), 80);
     }
     sheet.querySelector('#btnNoteEditOrig').onclick = () => openPublishModal(media, rev);
 
@@ -2181,11 +2621,64 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
   });
 
   const cInput = sheet.querySelector('#noteCommentInput');
+  enableAutoGrow(cInput, 112);
+  attachInlineMentionHelper(cInput, {
+    anchorEl: sheet.querySelector('#noteStickyComposerRow'),
+    placeBefore: true
+  });
+
   sheet.querySelectorAll('[data-reply-nick]').forEach((btn) => {
     btn.onclick = () => {
       const nick = btn.getAttribute('data-reply-nick');
-      cInput.value = `回复 @${nick} ：`;
+      const prefix = `回复 @${nick} ：`;
+      cInput.value = cInput.value ? `${prefix}${cInput.value}` : prefix;
       cInput.focus();
+      cInput.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+  });
+
+  sheet.querySelectorAll('[data-edit-comment]').forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.getAttribute('data-edit-comment');
+      const box = sheet.querySelector(`#noteEditCmt_${cid}`);
+      if (!box) return;
+      box.classList.toggle('hidden');
+      const ta = box.querySelector('textarea');
+      if (ta && !box.classList.contains('hidden')) {
+        enableAutoGrow(ta, 160);
+        if (!ta.dataset.mentionBound) {
+          ta.dataset.mentionBound = '1';
+          attachInlineMentionHelper(ta);
+        }
+        ta.focus();
+      }
+    };
+  });
+
+  sheet.querySelectorAll('[data-cancel-edit-cmt]').forEach((btn) => {
+    btn.onclick = () => {
+      const cid = btn.getAttribute('data-cancel-edit-cmt');
+      sheet.querySelector(`#noteEditCmt_${cid}`)?.classList.add('hidden');
+    };
+  });
+
+  sheet.querySelectorAll('[data-save-edit-cmt]').forEach((btn) => {
+    btn.onclick = async () => {
+      const cid = btn.getAttribute('data-save-edit-cmt');
+      const ta = sheet.querySelector(`[data-note-cmt-ta="${cid}"]`);
+      const text = ta?.value.trim() || '';
+      try {
+        await api('/api/reactions/update', 'POST', {
+          userId: state.currentUser.id,
+          reactionId: cid,
+          commentText: text
+        });
+        toast('评论已修改');
+        await bootstrap();
+        openReviewNoteModal(rev.id);
+      } catch (err) {
+        toast(err.message);
+      }
     };
   });
 
@@ -2256,7 +2749,7 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
   };
   sheet.querySelector('#btnNoteSendComment').onclick = submitNoteComment;
   cInput.onkeydown = (e) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
       submitNoteComment();
     }
@@ -2264,18 +2757,28 @@ function openReviewNoteModal(reviewId, autoOpenFollowUp = false) {
 }
 
 // === 模态框管理 ===
+function requestCloseModal() {
+  if (typeof state.beforeBackdropClose === 'function') {
+    const allow = state.beforeBackdropClose();
+    if (allow === false) return;
+  }
+  closeModal();
+}
+
 function openModal(html) {
+  state.beforeBackdropClose = null;
   const backdrop = document.getElementById('modalBackdrop');
   const sheet = document.getElementById('modalSheet');
   sheet.innerHTML = html;
   backdrop.classList.remove('hidden');
   sheet.querySelectorAll('[data-close-modal]').forEach((b) => {
-    b.onclick = () => closeModal();
+    b.onclick = () => requestCloseModal();
   });
   return sheet;
 }
 
 function closeModal() {
+  state.beforeBackdropClose = null;
   document.getElementById('modalBackdrop').classList.add('hidden');
   document.getElementById('modalSheet').innerHTML = '';
 }
@@ -2671,39 +3174,77 @@ function openMediaDetailModal(mediaId) {
 }
 
 // === 模态框 2：发布 / 编辑作品与评价（含在线秒搜 + AI 文案解析自动填表）===
-function openPublishModal(prefillMedia = null, existingReview = null) {
+function openPublishModal(prefillMedia = null, existingReview = null, loadedDraft = null) {
   if (!ensureLoggedIn()) return;
 
-  const draft = {
-    mediaId: prefillMedia?.id || '',
-    category: prefillMedia?.category || 'movie',
-    title: prefillMedia?.title || '',
-    coverUrl: prefillMedia?.coverUrl || '',
-    genres: Array.isArray(prefillMedia?.genres) ? prefillMedia.genres.join('，') : (prefillMedia?.genres || ''),
-    watchPlatforms: new Set(Array.isArray(prefillMedia?.watchPlatforms) ? prefillMedia.watchPlatforms : []),
-    regionLanguage: prefillMedia?.regionLanguage || '',
-    releaseYear: prefillMedia?.releaseYear || '',
-    creator: prefillMedia?.creator || '',
-    summary: prefillMedia?.summary || '',
-    externalSource: prefillMedia?.externalSource || 'manual',
-    externalId: prefillMedia?.externalId || '',
+  const isEditingExisting = Boolean(existingReview?.id);
+  let restoredFromAuto = false;
+  let seedDraft = loadedDraft;
+  if (!isEditingExisting && !prefillMedia && !seedDraft) {
+    const auto = loadAutoDraft();
+    if (auto && (auto.title || auto.content || (Array.isArray(auto.imageUrls) && auto.imageUrls.length > 0))) {
+      seedDraft = auto;
+      restoredFromAuto = true;
+    }
+  }
 
-    watchStatus: existingReview?.watchStatus || 'done',
-    attitude: existingReview?.attitude || 'recommend',
-    rating: Number(existingReview?.rating) || 5,
-    content: existingReview?.content || '',
-    imageUrls: Array.isArray(existingReview?.imageUrls) ? [...existingReview.imageUrls] : [],
-    isSpoiler: Boolean(existingReview?.isSpoiler),
-    mentionIds: new Set()
+  const activeDraftId = seedDraft?.draftId || '';
+
+  const draft = {
+    mediaId: seedDraft?.mediaId ?? (prefillMedia?.id || ''),
+    category: seedDraft?.category || prefillMedia?.category || 'movie',
+    title: seedDraft?.title ?? (prefillMedia?.title || ''),
+    coverUrl: seedDraft?.coverUrl ?? (prefillMedia?.coverUrl || ''),
+    genres: seedDraft?.genres ?? (Array.isArray(prefillMedia?.genres) ? prefillMedia.genres.join('，') : (prefillMedia?.genres || '')),
+    watchPlatforms: new Set(
+      Array.isArray(seedDraft?.watchPlatforms)
+        ? seedDraft.watchPlatforms
+        : (Array.isArray(prefillMedia?.watchPlatforms) ? prefillMedia.watchPlatforms : [])
+    ),
+    customPlatformText: seedDraft?.customPlatformText || '',
+    regionLanguage: seedDraft?.regionLanguage ?? (prefillMedia?.regionLanguage || ''),
+    releaseYear: seedDraft?.releaseYear ?? (prefillMedia?.releaseYear || ''),
+    creator: seedDraft?.creator ?? (prefillMedia?.creator || ''),
+    summary: seedDraft?.summary ?? (prefillMedia?.summary || ''),
+    externalSource: seedDraft?.externalSource || prefillMedia?.externalSource || 'manual',
+    externalId: seedDraft?.externalId || prefillMedia?.externalId || '',
+
+    watchStatus: seedDraft?.watchStatus || existingReview?.watchStatus || 'done',
+    attitude: seedDraft?.attitude || existingReview?.attitude || 'recommend',
+    rating: Number(seedDraft?.rating ?? existingReview?.rating) || 5,
+    content: seedDraft?.content ?? (existingReview?.content || ''),
+    imageUrls: Array.isArray(seedDraft?.imageUrls)
+      ? [...seedDraft.imageUrls]
+      : (Array.isArray(existingReview?.imageUrls) ? [...existingReview.imageUrls] : []),
+    isSpoiler: seedDraft?.isSpoiler !== undefined ? Boolean(seedDraft.isSpoiler) : Boolean(existingReview?.isSpoiler),
+    mentionIds: new Set(Array.isArray(seedDraft?.mentionIds) ? seedDraft.mentionIds : []),
+    mentionNote: seedDraft?.mentionNote || '',
+    resPaste: seedDraft?.resPaste || '',
+    resCode: seedDraft?.resCode || '',
+    resNote: seedDraft?.resNote || ''
   };
 
   const otherFriends = state.users.filter((u) => u.id !== state.currentUser.id);
+  const savedDrafts = !isEditingExisting ? loadSavedDrafts() : [];
 
   const sheet = openModal(`
     <div class="modal-head">
-      <h2>${existingReview?.id ? '修改评价' : '＋ 记录作品'}</h2>
+      <div style="display:flex;align-items:center;gap:8px">
+        <h2>${isEditingExisting ? '修改评价' : '＋ 记录作品'}</h2>
+        ${!isEditingExisting && savedDrafts.length > 0
+          ? `<button type="button" id="btnToggleDraftTray" class="pill-btn" style="padding:3px 10px;font-size:12px">📂 草稿箱 (${savedDrafts.length})</button>`
+          : ''}
+      </div>
       <button class="close-btn" data-close-modal>✕</button>
     </div>
+
+    <div id="pubDraftTray" class="draft-tray-panel hidden"></div>
+
+    ${restoredFromAuto ? `
+    <div id="autoDraftBar" class="draft-restore-bar">
+      <span>📝 已恢复上次未发草稿</span>
+      <button type="button" id="btnClearAutoDraft" class="text-link-btn" style="color:#8A5A10;font-weight:650">清空重写</button>
+    </div>` : ''}
 
     ${!prefillMedia?.id ? `
     <div style="background:var(--bg-accent-soft);border:1px solid #C6DFD0;border-radius:14px;padding:11px 12px;margin-bottom:13px">
@@ -2776,14 +3317,17 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     </div>
 
     <div class="form-group">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px;gap:8px">
         <label class="form-label" style="margin:0">我的评语</label>
-        <label id="lblPubSpoiler" style="font-size:12.5px;color:#9A6316;cursor:pointer;display:flex;align-items:center;gap:4px">
-          <input type="checkbox" id="pubSpoiler" ${draft.isSpoiler ? 'checked' : ''} />
-          ⚠️ 含剧透
-        </label>
+        <div style="display:flex;align-items:center;gap:10px">
+          ${otherFriends.length > 0 ? `<button type="button" id="btnPubInsertAt" class="text-link-btn accent">@好友</button>` : ''}
+          <label id="lblPubSpoiler" style="font-size:12.5px;color:#9A6316;cursor:pointer;display:flex;align-items:center;gap:4px">
+            <input type="checkbox" id="pubSpoiler" ${draft.isSpoiler ? 'checked' : ''} />
+            ⚠️ 含剧透
+          </label>
+        </div>
       </div>
-      <textarea id="pubContent" class="form-textarea" rows="3" placeholder="聊聊你的感受...">${esc(draft.content)}</textarea>
+      <textarea id="pubContent" class="form-textarea" rows="4" enterkeyhint="enter" placeholder="聊聊你的感受（支持回车换行，输入 @ 可提好友）...">${esc(draft.content)}</textarea>
     </div>
 
     <div class="form-group">
@@ -2812,7 +3356,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
           <span id="lblPubPlatform">📺 观看平台（可多选）</span>
         </div>
         <div id="pubPlatformChips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:7px"></div>
-        <input id="pubCustomPlatform" class="form-input" style="padding:6px 10px;font-size:12.5px" placeholder="其他平台（逗号分隔）" />
+        <input id="pubCustomPlatform" class="form-input" style="padding:6px 10px;font-size:12.5px" placeholder="其他平台（逗号分隔）" value="${esc(draft.customPlatformText)}" />
       </div>
 
       <div id="optPanelMeta" class="opt-panel hidden">
@@ -2854,20 +3398,20 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
 
       ${otherFriends.length > 0 ? `
       <div id="optPanelMention" class="opt-panel hidden">
-        <div class="opt-panel-head"><span>📮 选择要 @ 的好友</span></div>
+        <div class="opt-panel-head"><span>📮 投递到好友的安利箱</span></div>
         <div class="seg-group" id="pubMentionGroup">
-          ${otherFriends.map((u) => `<button type="button" class="seg-item" data-pub-mention="${esc(u.id)}">@${esc(u.nickname)}</button>`).join('')}
+          ${otherFriends.map((u) => `<button type="button" class="seg-item ${draft.mentionIds.has(u.id) ? 'active' : ''}" data-pub-mention="${esc(u.id)}">@${esc(u.nickname)}</button>`).join('')}
         </div>
-        <input id="pubMentionNote" class="form-input hidden" style="margin-top:8px" placeholder="附一句留言（选填）" />
+        <input id="pubMentionNote" class="form-input ${draft.mentionIds.size ? '' : 'hidden'}" style="margin-top:8px" placeholder="附一句留言（选填）" value="${esc(draft.mentionNote)}" />
       </div>` : ''}
 
       <div id="optPanelResource" class="opt-panel hidden">
         <div class="form-group" style="margin-bottom:8px">
           <label class="form-label">网盘分享口令或链接</label>
-          <input id="pubResPaste" class="form-input" placeholder="粘贴网盘分享文案或 https://..." />
+          <input id="pubResPaste" class="form-input" placeholder="粘贴网盘分享文案或 https://..." value="${esc(draft.resPaste)}" />
           <div class="form-row-2" style="margin-top:6px">
-            <input id="pubResCode" class="form-input" placeholder="提取码（选填）" />
-            <input id="pubResNote" class="form-input" placeholder="备注（选填）" />
+            <input id="pubResCode" class="form-input" placeholder="提取码（选填）" value="${esc(draft.resCode)}" />
+            <input id="pubResNote" class="form-input" placeholder="备注（选填）" value="${esc(draft.resNote)}" />
           </div>
         </div>
         <div class="form-group" style="margin-bottom:0">
@@ -2878,8 +3422,10 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     </div>
 
     <div style="display:flex;gap:10px;margin-top:14px">
-      ${existingReview?.id ? `<button type="button" id="btnDeleteMyRev" class="btn-danger-outline">删除</button>` : ''}
-      <button type="button" id="btnSubmitPublish" class="btn-primary" style="flex:1;padding:11px">${existingReview?.id ? '保存修改' : '发布'}</button>
+      ${isEditingExisting
+        ? `<button type="button" id="btnDeleteMyRev" class="btn-danger-outline">删除</button>`
+        : `<button type="button" id="btnStashDraft" class="btn-secondary" style="padding:11px 14px">存草稿</button>`}
+      <button type="button" id="btnSubmitPublish" class="btn-primary" style="flex:1;padding:11px">${isEditingExisting ? '保存修改' : '发布'}</button>
     </div>
   `);
 
@@ -3322,6 +3868,151 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
     };
   }
 
+  const pubContentTa = sheet.querySelector('#pubContent');
+  enableAutoGrow(pubContentTa, 280);
+  attachInlineMentionHelper(pubContentTa, { triggerBtn: sheet.querySelector('#btnPubInsertAt') });
+  enableAutoGrow(sheet.querySelector('#pubSummary'), 180);
+
+  const collectDraftSnapshot = () => ({
+    draftId: activeDraftId || '',
+    mediaId: draft.mediaId,
+    category: draft.category,
+    title: sheet.querySelector('#pubTitle')?.value || '',
+    coverUrl: sheet.querySelector('#pubCoverUrl')?.value || '',
+    genres: sheet.querySelector('#pubGenres')?.value || '',
+    watchPlatforms: [...draft.watchPlatforms],
+    customPlatformText: sheet.querySelector('#pubCustomPlatform')?.value || '',
+    regionLanguage: sheet.querySelector('#pubRegion')?.value || '',
+    releaseYear: sheet.querySelector('#pubYear')?.value || '',
+    creator: sheet.querySelector('#pubCreator')?.value || '',
+    summary: sheet.querySelector('#pubSummary')?.value || '',
+    externalSource: draft.externalSource,
+    externalId: draft.externalId,
+    watchStatus: draft.watchStatus,
+    attitude: draft.attitude,
+    rating: draft.rating,
+    content: pubContentTa?.value || '',
+    imageUrls: [...draft.imageUrls],
+    isSpoiler: Boolean(sheet.querySelector('#pubSpoiler')?.checked),
+    mentionIds: [...draft.mentionIds],
+    mentionNote: mentionNoteInput ? mentionNoteInput.value : '',
+    resPaste: sheet.querySelector('#pubResPaste')?.value || '',
+    resCode: sheet.querySelector('#pubResCode')?.value || '',
+    resNote: sheet.querySelector('#pubResNote')?.value || ''
+  });
+
+  const initialSnapshotJson = JSON.stringify(collectDraftSnapshot());
+
+  const syncAutoDraftNow = () => {
+    if (isEditingExisting) return false;
+    const snap = collectDraftSnapshot();
+    const hasMeaningful = Boolean(
+      snap.title.trim() || snap.content.trim() || snap.imageUrls.length > 0 || snap.resPaste.trim()
+    );
+    if (hasMeaningful) {
+      saveAutoDraft(snap);
+      return true;
+    }
+    clearAutoDraft();
+    return false;
+  };
+
+  if (!isEditingExisting) {
+    sheet.addEventListener('input', () => syncAutoDraftNow());
+    sheet.addEventListener('change', () => syncAutoDraftNow());
+    sheet.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) setTimeout(syncAutoDraftNow, 0);
+    });
+  }
+
+  state.beforeBackdropClose = () => {
+    if (!isEditingExisting) {
+      const saved = syncAutoDraftNow();
+      if (saved) toast('已自动存至草稿，下次点「记一笔」可继续');
+      if (state.activeTab === 'me') renderMeTab();
+      return true;
+    }
+    const nowJson = JSON.stringify(collectDraftSnapshot());
+    if (nowJson !== initialSnapshotJson) {
+      return confirm('修改尚未保存，确定放弃并退出吗？');
+    }
+    return true;
+  };
+
+  const btnClearAuto = sheet.querySelector('#btnClearAutoDraft');
+  if (btnClearAuto) {
+    btnClearAuto.onclick = () => {
+      clearAutoDraft();
+      openPublishModal(null, null, {
+        category: 'movie',
+        title: '',
+        content: '',
+        imageUrls: [],
+        watchPlatforms: []
+      });
+    };
+  }
+
+  const btnToggleTray = sheet.querySelector('#btnToggleDraftTray');
+  const draftTrayEl = sheet.querySelector('#pubDraftTray');
+  if (btnToggleTray && draftTrayEl) {
+    const paintDraftTray = () => {
+      const list = loadSavedDrafts();
+      btnToggleTray.textContent = `📂 草稿箱 (${list.length})`;
+      if (list.length === 0) {
+        draftTrayEl.classList.add('hidden');
+        btnToggleTray.classList.add('hidden');
+        return;
+      }
+      draftTrayEl.innerHTML = list
+        .map(
+          (d) => `
+          <div class="draft-row">
+            <div style="min-width:0;flex:1;cursor:pointer" data-pick-saved-draft="${esc(d.draftId)}">
+              <div style="font-size:13px;font-weight:650">${esc(d.title || '未填作品名')} <span class="cat-tag">${esc(CATEGORY_META[d.category]?.label || '')}</span></div>
+              <div style="font-size:12px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc((d.content || '暂无评语').slice(0, 38))}</div>
+            </div>
+            <div style="display:flex;gap:5px;flex-shrink:0">
+              <button type="button" class="btn-primary" style="padding:3px 9px;font-size:12px" data-pick-saved-draft="${esc(d.draftId)}">载入</button>
+              <button type="button" class="btn-secondary" style="padding:3px 7px;font-size:12px" data-rm-saved-draft="${esc(d.draftId)}">✕</button>
+            </div>
+          </div>`
+        )
+        .join('');
+      draftTrayEl.querySelectorAll('[data-pick-saved-draft]').forEach((el) => {
+        el.onclick = () => {
+          const picked = loadSavedDrafts().find((x) => x.draftId === el.getAttribute('data-pick-saved-draft'));
+          if (picked) openPublishModal(null, null, picked);
+        };
+      });
+      draftTrayEl.querySelectorAll('[data-rm-saved-draft]').forEach((b) => {
+        b.onclick = () => {
+          removeSavedDraft(b.getAttribute('data-rm-saved-draft'));
+          paintDraftTray();
+        };
+      });
+    };
+    btnToggleTray.onclick = () => {
+      draftTrayEl.classList.toggle('hidden');
+      if (!draftTrayEl.classList.contains('hidden')) paintDraftTray();
+    };
+  }
+
+  const btnStashDraft = sheet.querySelector('#btnStashDraft');
+  if (btnStashDraft) {
+    btnStashDraft.onclick = () => {
+      const snap = collectDraftSnapshot();
+      if (!snap.title.trim() && !snap.content.trim() && snap.imageUrls.length === 0) {
+        return toast('先写点内容或填个作品名再存草稿吧');
+      }
+      upsertSavedDraft(snap);
+      clearAutoDraft();
+      closeModal();
+      toast('📂 已存入草稿箱');
+      if (state.activeTab === 'me') renderMeTab();
+    };
+  }
+
   const pubResPaste = sheet.querySelector('#pubResPaste');
   if (pubResPaste) {
     pubResPaste.oninput = (e) => {
@@ -3380,7 +4071,7 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
           watchStatus: draft.watchStatus,
           attitude: draft.watchStatus === 'wish' ? null : draft.attitude,
           rating: draft.watchStatus === 'wish' ? null : draft.rating,
-          content: sheet.querySelector('#pubContent').value.trim(),
+          content: pubContentTa.value.trim(),
           imageUrls: draft.imageUrls,
           isSpoiler: sheet.querySelector('#pubSpoiler').checked
         },
@@ -3398,13 +4089,17 @@ function openPublishModal(prefillMedia = null, existingReview = null) {
         );
       }
 
+      if (!isEditingExisting) {
+        clearAutoDraft();
+        if (activeDraftId) removeSavedDraft(activeDraftId);
+      }
       closeModal();
       toast(res.mergedExisting ? '已发布并归并至同作品条目' : '发布成功');
       await bootstrap();
     } catch (err) {
       toast(err.message);
       btn.disabled = false;
-      btn.textContent = existingReview?.id ? '保存修改' : '发布';
+      btn.textContent = isEditingExisting ? '保存修改' : '发布';
     }
   };
 }
@@ -3859,7 +4554,7 @@ document.getElementById('btnUserHeader').onclick = () => {
 };
 
 document.getElementById('modalBackdrop').onclick = (e) => {
-  if (e.target.id === 'modalBackdrop') closeModal();
+  if (e.target.id === 'modalBackdrop') requestCloseModal();
 };
 
 document.getElementById('lightbox').onclick = () => {
